@@ -1,0 +1,6 @@
+{
+  "id": "payment-unavailable",
+  "operation": "stop-payment",
+  "load": {"count": 2, "concurrency": 1, "interval": 0.05},
+  "recovery": "start-payment-and-clear-faults"
+}

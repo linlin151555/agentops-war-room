@@ -1,0 +1,7 @@
+{
+  "id": "payment-delay",
+  "operation": "configure-payment",
+  "settings": {"delay_seconds": 4, "db_hold_seconds": 0, "decline_payments": false},
+  "load": {"count": 2, "concurrency": 1, "interval": 0.05},
+  "recovery": "clear-faults"
+}

@@ -1,0 +1,49 @@
+discovery.docker "lab" {
+  host = "unix:///var/run/docker.sock"
+  refresh_interval = "2s"
+  filter {
+    name   = "label"
+    values = ["com.docker.compose.project=agentops-week02-lab"]
+  }
+}
+
+discovery.relabel "business" {
+  targets = discovery.docker.lab.targets
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    regex         = "order|payment"
+    action        = "keep"
+  }
+  rule {
+    source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+    target_label  = "service_name"
+  }
+  rule {
+    target_label = "job"
+    replacement  = "agentops"
+  }
+}
+
+loki.source.docker "lab" {
+  host       = "unix:///var/run/docker.sock"
+  targets    = discovery.relabel.business.output
+  forward_to = [loki.process.json.receiver]
+}
+
+loki.process "json" {
+  stage.json {
+    expressions = { timestamp = "timestamp" }
+  }
+  stage.timestamp {
+    source            = "timestamp"
+    format            = "RFC3339Nano"
+    action_on_failure = "skip"
+  }
+  forward_to = [loki.write.local.receiver]
+}
+
+loki.write "local" {
+  endpoint {
+    url = "http://loki:3100/loki/api/v1/push"
+  }
+}

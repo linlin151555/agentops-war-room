@@ -1,0 +1,7 @@
+{
+  "operator_evaluation_only": true,
+  "never_include_in_agent_input": true,
+  "payment-delay": {"root_cause": "Payment experimental response delay", "distinguish_by": ["Payment scrape remains up", "payment_started and eventual payment_completed", "long Payment server span"]},
+  "payment-unavailable": {"root_cause": "Payment service stopped", "distinguish_by": ["Prometheus Payment up=0", "Order HTTP client transport error", "no Payment server span for the failed call"]},
+  "payment-pool-wait": {"root_cause": "Bounded lab connection holding saturates the limited Payment business connection pool", "not_a_connection_leak": true, "distinguish_by": ["db_pool_wait_timeouts_total increases", "db_pool_wait_timeout event", "db.pool_hold error span", "pool checked-out returns to zero after recovery"]}
+}

@@ -1,0 +1,60 @@
+# Local configuration; keep example templates in the repository.
+.env
+.env.*
+!.env.example
+!.env.*.example
+*.local
+
+# Python environments and bytecode.
+venv/
+.venv/
+/env/
+/ENV/
+__pycache__/
+*.py[cod]
+
+# Generated run results, evidence, reports and logs (retained locally).
+/artifacts/
+/docs/weekly_result/
+/logs/
+*.log
+*.log.*
+
+# Test, coverage, type-checking and lint caches.
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.tox/
+.nox/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+
+# Local databases and exported runtime data.
+/data/
+/backups/
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.dump
+
+# Python build and packaging output.
+/build/
+/dist/
+*.egg-info/
+.eggs/
+
+# Editor and operating-system files.
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+*~

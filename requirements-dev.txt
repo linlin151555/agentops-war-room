@@ -1,0 +1,3 @@
+-r requirements.txt
+# SQLite is only a fast, isolated test backend; Compose uses PostgreSQL.
+aiosqlite==0.22.1

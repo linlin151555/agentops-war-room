@@ -1,0 +1,8 @@
+{
+  "id": "payment-pool-wait",
+  "operation": "configure-payment",
+  "required_pool": {"size": 1, "max_overflow": 0, "timeout_seconds": 0.25},
+  "settings": {"delay_seconds": 0, "db_hold_seconds": 1, "decline_payments": false},
+  "load": {"count": 8, "concurrency": 8, "interval": 0},
+  "recovery": "clear-faults-and-wait-for-bounded-holds"
+}
