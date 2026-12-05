@@ -1,0 +1,47 @@
+"""从命令行用真实模型和监控栈运行一次 Agent 调查。"""
+
+import argparse
+import asyncio
+import json
+import os
+
+from agent.graph import run_investigation
+from agent.schemas import IncidentCreate
+from agent.scripts._smoke import add_window_arguments, check_archive, parse_incident
+from agent.storage import EvidenceStore
+
+
+def run_diagnosis(incident: IncidentCreate, store: EvidenceStore, *, transport: str) -> int:
+    os.environ["AGENT_TOOL_TRANSPORT"] = transport
+    print("调查目录", store.folder, flush=True)
+    print("调用方式", transport, flush=True)
+
+    _, state = asyncio.run(run_investigation(incident, store=store))
+    report_path = store.folder / "report.json"
+    report = json.loads(report_path.read_bytes())
+    check_archive(store, list(state["evidence"].values()))
+    print("模型轮数", state["model_rounds"], "工具次数", state["tool_attempts"])
+    print("报告状态", report["report_status"], "结论", report["conclusion"])
+    for error in state["tool_errors"]:
+        print("工具错误", error)
+    print("JSON 报告", report_path)
+    print("Markdown 报告", store.folder / "report.md")
+    return int(
+        report["report_status"] != "validated"
+        or not state["evidence"]
+        or bool(state["tool_errors"])
+    )
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    add_window_arguments(parser)
+    parser.add_argument("--transport", choices=("direct", "mcp"), default="mcp")
+    parser.add_argument("--symptom", required=True, help="作为模型输入的问题描述")
+    args = parser.parse_args()
+    incident = parse_incident(parser, args, args.symptom)
+    return run_diagnosis(incident, EvidenceStore(), transport=args.transport)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

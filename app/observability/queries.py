@@ -8,6 +8,7 @@ import httpx
 
 
 SERVICES = {"order", "payment"}
+MAX_EVIDENCE_RESPONSE_BYTES = 2 * 1024 * 1024
 METRICS = {
     "requests": 'sum(rate(http_server_requests_total{{service_name="{service}"}}[30s]))',
     "errors": 'sum(rate(http_server_errors_total{{service_name="{service}"}}[30s]))',
@@ -16,6 +17,10 @@ METRICS = {
     "pool_in_use": 'db_pool_checked_out{{service_name="{service}"}}',
     "up": 'up{{job="agentops",service_name="{service}"}}',
 }
+
+
+class ResponseTooLargeError(ValueError):
+    """遥测响应超出单次读取预算。"""
 
 
 def utc(value: str | datetime) -> datetime:
@@ -54,9 +59,18 @@ class EvidenceClient:
         self.http.close()
 
     def get(self, url, params=None):
-        response = self.http.get(url, params=params, headers={"Accept": "application/json"})
-        response.raise_for_status()
-        result = response.json()
+        body = bytearray()
+        with self.http.stream("GET", url, params=params, headers={"Accept": "application/json"}) as response:
+            response.raise_for_status()
+            for chunk in response.iter_bytes(chunk_size=64 * 1024):
+                if len(body) + len(chunk) > MAX_EVIDENCE_RESPONSE_BYTES:
+                    raise ResponseTooLargeError(
+                        f"Evidence response exceeds {MAX_EVIDENCE_RESPONSE_BYTES} bytes"
+                    )
+                body.extend(chunk)
+        result = json.loads(body)
+        if not isinstance(result, dict):
+            raise ValueError("Evidence response must be a JSON object")
         if result.get("status") == "error":
             raise RuntimeError(f"Evidence backend error: {result.get('errorType', 'unknown')}")
         return result
