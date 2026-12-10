@@ -10,6 +10,7 @@ from fastapi.responses import PlainTextResponse
 
 from agent.schemas import Incident, IncidentCreate, StrictModel
 from agent.service import InvestigationConflict, InvestigationService
+from agent.workflow import WorkflowConfigurationError
 
 
 class InvestigationStart(StrictModel):
@@ -67,6 +68,8 @@ async def start_investigation(
         raise HTTPException(status_code=404, detail="INCIDENT_NOT_FOUND") from exc
     except InvestigationConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except WorkflowConfigurationError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @app.get("/investigations/{job_id}")

@@ -15,6 +15,7 @@ class InvestigationProgress:
 
     model_rounds: int = 0
     tool_attempts: int = 0
+    model_calls: int = 0
 
 
 class InvestigationState(TypedDict):
@@ -27,3 +28,4 @@ class InvestigationState(TypedDict):
     tool_attempts: int
     report_draft: str
     report_error: NotRequired[str]
+    model_calls: NotRequired[int]

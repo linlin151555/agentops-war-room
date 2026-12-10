@@ -1,17 +1,19 @@
 import asyncio
 import json
 import unittest
+from contextlib import asynccontextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from uuid import uuid4
 
 import httpx
 from anyio import current_time
 from langchain_core.messages import AIMessage
 
-from agent import graph
+from agent import graph, multi_graph, workflow
 from agent.api import app
+from agent.experts import InvestigationTools
 from agent.service import InvestigationService
 from agent.storage import EvidenceStore, json_bytes, write_atomic
 from agent.tests.fixtures import END, START, draft, incident, metric_payload
@@ -19,6 +21,9 @@ from agent.tests.fixtures import END, START, draft, incident, metric_payload
 
 class ServiceApiTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.enterContext(patch.dict("os.environ", {
+            "AGENT_WORKFLOW": "single", "AGENT_TOOL_TRANSPORT": "direct",
+        }))
         self.root = Path(self.enterContext(TemporaryDirectory()))
         self.service = InvestigationService(self.root)
         with patch("agent.api.InvestigationService", return_value=self.service):
@@ -40,8 +45,9 @@ class ServiceApiTests(unittest.IsolatedAsyncioTestCase):
     async def test_end_to_end_api_and_idempotent_start(self):
         release = asyncio.Event()
 
-        async def scripted_investigation(incident, *, store, persist_report, progress):
+        async def scripted_investigation(incident, *, store, persist_report, trace):
             self.assertFalse(persist_report)
+            self.assertIs(trace.store, store)
             await release.wait()
             record = store.save(
                 source="prometheus", kind="metrics", service="order", start=START, end=END,
@@ -85,6 +91,7 @@ class ServiceApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.service.jobs), 1)
         status = (await self.client.get(url)).json()
         self.assertEqual(status["status"], "completed")
+        self.assertEqual((status["workflow"], status["transport"]), ("single", "direct"))
         self.assertTrue(status["report_available"])
         self.assertEqual(status["tool_attempts"], 1)
         evidence = (await self.client.get(url + "/evidence")).json()
@@ -201,3 +208,79 @@ class ServiceApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(restarted.requests[request_key], job_id)
         archived = json.loads(path.read_bytes())
         self.assertEqual((archived["status"], archived["stop_reason"]), ("failed", "server_restarted"))
+
+    async def test_multi_rejects_direct_transport(self):
+        with patch.dict("os.environ", {"AGENT_WORKFLOW": "multi"}):
+            response = await self.start_investigation(await self.create_incident(), str(uuid4()))
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(self.service.jobs, {})
+
+    async def test_multi_deadline_and_shutdown_preserve_completed_evidence(self):
+        incident_id = await self.create_incident()
+        for stop, terminal in (
+            ("deadline", ("timed_out", "deadline_exceeded")),
+            ("shutdown", ("failed", "server_shutdown")),
+        ):
+            with self.subTest(stop=stop):
+                metrics_saved = asyncio.Event()
+                logs_waiting = asyncio.Event()
+                model = Mock(ainvoke=AsyncMock())
+                model.bind_tools.return_value.ainvoke = AsyncMock(
+                    return_value=AIMessage(content="", tool_calls=[
+                        {"name": "query_metrics", "id": "metric", "args": {"metric": "up"}},
+                    ]),
+                )
+
+                @asynccontextmanager
+                async def open_session(event, store):
+                    yield object()
+
+                async def query(tools, name, arguments):
+                    if name == "query_metrics":
+                        record = tools.store.save(
+                            source="prometheus", kind="metrics", service="order",
+                            start=START, end=END, query={"metric": "up"},
+                            payload=metric_payload("1"), summary="采样", observations={},
+                            quality="observed",
+                        )
+                        metrics_saved.set()
+                        return record
+                    self.assertEqual(name, "query_logs")
+                    await metrics_saved.wait()
+                    logs_waiting.set()
+                    if stop == "deadline":
+                        self.service.cancel_scope.deadline = current_time()
+                    await asyncio.Event().wait()
+
+                with (
+                    patch.dict("os.environ", {"AGENT_WORKFLOW": "multi", "AGENT_TOOL_TRANSPORT": "mcp"}),
+                    patch.object(workflow, "build_model", return_value=model),
+                    patch.object(multi_graph, "open_mcp_client", open_session),
+                    patch.object(InvestigationTools, "call", query),
+                ):
+                    begun = await self.start_investigation(incident_id, str(uuid4()))
+                    self.assertEqual(begun.status_code, 202)
+                    task = self.service.task
+                    await asyncio.wait_for(logs_waiting.wait(), timeout=3)
+                    if stop == "shutdown":
+                        await self.service.close()
+                    await asyncio.wait_for(task, timeout=3)
+
+                job_id = begun.json()["investigation_id"]
+                url = f"/investigations/{job_id}"
+                status = (await self.client.get(url)).json()
+                self.assertEqual((status["status"], status["stop_reason"]), terminal)
+                self.assertEqual((status["workflow"], status["transport"]), ("multi", "mcp"))
+                self.assertEqual((status["model_calls"], status["tool_attempts"]), (1, 2))
+                self.assertFalse(status["report_available"])
+                self.assertEqual(len((await self.client.get(url + "/evidence")).json()), 1)
+                self.assertEqual((await self.client.get(url + "/report")).status_code, 409)
+                model.ainvoke.assert_not_awaited()
+
+                path = self.service.folder_for(job_id) / "events.jsonl"
+                events = [json.loads(line) for line in path.read_bytes().splitlines()]
+                self.assertEqual(events[-1]["event"], "investigation_finished")
+                self.assertEqual(events[-1]["stop_reason"], terminal[1])
+                logs = next(event for event in events
+                            if event["event"] == "tool_result" and event["tool_name"] == "query_logs")
+                self.assertIn(logs["status"], {"cancelled", "interrupted"})

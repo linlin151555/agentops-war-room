@@ -1,7 +1,6 @@
 """执行单 Agent 的调查循环。"""
 
 import asyncio
-import json
 import logging
 import math
 import os
@@ -11,7 +10,7 @@ from inspect import signature
 import httpx
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from langgraph.graph import END, START, StateGraph
-from mcp import Client
+from mcp import Client, MCPError
 
 from agent.model import TOOL_REGISTRY, build_agent_model, build_model
 from agent.prompts import REPORT_SYSTEM_PROMPT, build_investigation_messages
@@ -22,6 +21,7 @@ from agent.state import InvestigationProgress, InvestigationState
 from agent.storage import EvidenceStore
 from app.observability.queries import log_rows, trace_spans
 from agent.mcp_client import call_evidence, open_mcp_client
+from agent.trajectory import InvestigationTrace, append_event, invoke_model, trace_call
 
 
 MAX_ROUNDS = 4
@@ -185,22 +185,26 @@ def record_tool_event(store, transport, call, result):
     else:
         event.update(status=result["quality"], evidence_id=result["evidence_id"])
 
-    with (store.folder / "events.jsonl").open("a", encoding="utf-8") as events:
-        events.write(json.dumps(event, ensure_ascii=False) + "\n")
+    append_event(store, event)
 
 
 def build_graph(
     store, agent_model, report_model, *,
     mcp_client: Client | None = None,
     progress: InvestigationProgress | None = None,
+    trace: InvestigationTrace | None = None,
 ):
     transport = "mcp" if mcp_client is not None else "direct"
-    if progress is None:
+    if trace is not None:
+        progress = trace.progress
+    elif progress is None:
         progress = InvestigationProgress()
 
     async def decide(state: InvestigationState):
-        progress.model_rounds = state["model_rounds"] + 1
-        reply = await agent_model.ainvoke(state["messages"])
+        reply = await invoke_model(
+            agent_model, state["messages"], trace=trace, progress=progress,
+            role="investigator", node="decide",
+        )
         return {
             "messages": [reply],
             "model_rounds": progress.model_rounds,
@@ -222,22 +226,30 @@ def build_graph(
                 attempts += 1
                 progress.tool_attempts = attempts
                 try:
-                    if mcp_client is None:
-                        record = await asyncio.to_thread(
-                            run_tool, call, state["incident"], known, store
+                    with trace_call(
+                        trace, "tool", node="tools", expert="single",
+                        tool_name=name, tool_call_id=call["id"],
+                    ) as event:
+                        if mcp_client is None:
+                            record = await asyncio.to_thread(
+                                run_tool, call, state["incident"], known, store
+                            )
+                        else:
+                            record = await run_mcp_tool(
+                                call, state["incident"], store, mcp_client
+                            )
+                        evidence[record.evidence_id] = record
+                        result = model_evidence(record)
+                        event.update(
+                            status=record.quality,
+                            evidence_id=record.evidence_id, raw_ref=record.raw_ref,
                         )
-                    else:
-                        record = await run_mcp_tool(
-                            call, state["incident"], store, mcp_client
-                        )
-                except (ValueError, TypeError, KeyError, RuntimeError, httpx.HTTPError) as exc:
+                except (MCPError, ValueError, TypeError, KeyError, RuntimeError, httpx.HTTPError) as exc:
                     result = {"error": type(exc).__name__}
                     errors.append(f"{name}: {type(exc).__name__}")
-                else:
-                    evidence[record.evidence_id] = record
-                    result = model_evidence(record)
-                
-                record_tool_event(store, transport, call, result)
+
+                if trace is None:
+                    record_tool_event(store, transport, call, result)
 
             messages.append(ToolMessage(
                 content=model_json(result),
@@ -259,10 +271,10 @@ def build_graph(
             "tool_errors": state["tool_errors"],
         }
         try:
-            reply = await report_model.ainvoke([
+            reply = await invoke_model(report_model, [
                 SystemMessage(content=REPORT_SYSTEM_PROMPT),
                 HumanMessage(content=model_json(context)),
-            ])
+            ], trace=trace, progress=progress, role="report", node="finish")
         except Exception as exc:
             logger.warning("Report model failed for %s: %s", store.investigation_id, type(exc).__name__)
             return {"report_error": "report_model_failed"}
@@ -293,15 +305,22 @@ async def run_investigation(
     incident: IncidentCreate,
     *,
     store: EvidenceStore | None = None,
-    persist_report: bool = True,
     progress: InvestigationProgress | None = None,
+    trace: InvestigationTrace | None = None,
+    transport: str | None = None,
 ):
-    transport = os.getenv("AGENT_TOOL_TRANSPORT", "direct").strip().lower()
+    if transport is None:
+        transport = os.getenv("AGENT_TOOL_TRANSPORT", "direct").strip().lower()
     if transport not in {"direct", "mcp"}:
         raise ValueError("AGENT_TOOL_TRANSPORT 必须是 direct 或 mcp")
 
     if store is None:
         store = EvidenceStore()
+
+    if trace is not None:
+        progress = trace.progress
+    elif progress is None:
+        progress = InvestigationProgress()
 
     agent_model = build_agent_model()
     report_model = build_model()
@@ -318,14 +337,13 @@ async def run_investigation(
 
     if transport == "mcp":
         async with open_mcp_client(incident, store) as client:
-            graph = build_graph(store, agent_model, report_model, mcp_client=client, progress=progress)
+            graph = build_graph(store, agent_model, report_model, mcp_client=client, progress=progress, trace=trace)
             result = await graph.ainvoke(initial_state)
     else:
-        graph = build_graph(store, agent_model, report_model, progress=progress)
+        graph = build_graph(store, agent_model, report_model, progress=progress, trace=trace)
         result = await graph.ainvoke(initial_state)
 
-    if persist_report:
-        save_report(store, result)
+    result["model_calls"] = progress.model_calls
     return store, result
 
 

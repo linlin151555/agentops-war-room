@@ -2,11 +2,12 @@
 
 import re
 from hashlib import sha256
-from typing import Literal
+from collections.abc import Sequence
+from typing import Literal, NotRequired, TypedDict
 
 from pydantic import Field, ValidationError
 
-from agent.schemas import Evidence, StrictModel, now_utc
+from agent.schemas import Evidence, IncidentCreate, StrictModel, now_utc
 from agent.state import InvestigationState
 from agent.storage import EvidenceStore, json_bytes, write_atomic
 
@@ -144,7 +145,32 @@ def render_markdown(report: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def save_report(store: EvidenceStore, state: InvestigationState) -> dict:
+def evidence_finding(record: Evidence) -> Finding:
+    services = "、".join(record.service_names)
+    result = "有可用观测" if record.quality == "observed" else "未返回可用观测"
+    return Finding(
+        statement=f"{services} 的 {record.kind} 查询{result}。",
+        evidence_ids=[record.evidence_id],
+    )
+
+
+class ReportInput(TypedDict):
+    incident: IncidentCreate
+    evidence: dict[str, Evidence]
+    tool_errors: list[str]
+    model_rounds: int
+    tool_attempts: int
+    report_draft: str
+    report_error: NotRequired[str]
+
+
+def save_report(
+    store: EvidenceStore, 
+    state: ReportInput,
+    *,
+    extra_missing: Sequence[str] = (),
+    model_calls: int | None = None,
+) -> dict:
     status = "validated"
     validation_error = None
     links = {}
@@ -159,12 +185,7 @@ def save_report(store: EvidenceStore, state: InvestigationState) -> dict:
                 links[evidence_id] = verified_raw_ref(store, evidence_id, record)
             except (ValueError, OSError):
                 continue
-            services = "、".join(record.service_names)
-            result = "有可用观测" if record.quality == "observed" else "未返回可用观测"
-            findings.append(Finding(
-                statement=f"{services} 的 {record.kind} 查询{result}。",
-                evidence_ids=[evidence_id],
-            ))
+            findings.append(evidence_finding(record))
     else:
         try:
             draft = parse_draft(state["report_draft"])
@@ -203,6 +224,13 @@ def save_report(store: EvidenceStore, state: InvestigationState) -> dict:
         "tool_errors": state["tool_errors"],
         "evidence_links": links,
     }
+
+    if extra_missing:
+        report["missing_evidence"] = list(dict.fromkeys(
+            [*extra_missing, *report["missing_evidence"]]
+        ))[:20]
+    if model_calls is not None:
+        report["model_calls"] = model_calls
 
     markdown = render_markdown(report)
     write_atomic(store.folder / "report.json", json_bytes(report))

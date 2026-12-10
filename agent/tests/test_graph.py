@@ -9,10 +9,11 @@ import httpx
 from langchain_core.messages import AIMessage, ToolMessage
 from mcp import Client
 
-from agent import graph
+from agent import graph, workflow
 from agent.mcp_server import build_server
 from agent.storage import EvidenceStore
 from agent.tests.fixtures import END, START, TRACE_ID, draft, incident, metric_payload, trace_payload
+from agent.trajectory import InvestigationTrace
 from app.observability.queries import EvidenceClient
 
 
@@ -35,10 +36,11 @@ class GraphTests(unittest.IsolatedAsyncioTestCase):
     async def run_graph(self, replies, transport="direct"):
         decision_model = AsyncMock()
         decision_model.ainvoke.side_effect = replies
-        with patch.dict("os.environ", {"AGENT_TOOL_TRANSPORT": transport}), patch.object(
+        with patch.object(
             graph, "build_agent_model", return_value=decision_model,
         ), patch.object(graph, "build_model", return_value=self.report_model):
-            _, state = await graph.run_investigation(self.incident, store=self.store)
+            trace = InvestigationTrace(self.store, "single", transport)
+            _, state = await workflow.run_investigation(self.incident, trace=trace)
         self.report_model.ainvoke.assert_awaited_once()
         return state
 
@@ -92,7 +94,8 @@ class GraphTests(unittest.IsolatedAsyncioTestCase):
         report = json.loads((self.store.folder / "report.json").read_bytes())
         self.assertEqual(set(report["evidence_links"]), set(state["evidence"]))
         events = [json.loads(line) for line in (self.store.folder / "events.jsonl").read_bytes().splitlines()]
-        self.assertEqual([(event["transport"], event["tool_call_id"]) for event in events],
+        self.assertEqual([(event["transport"], event["tool_call_id"])
+                          for event in events if event["event"] == "tool_result"],
                          [("mcp", "search"), ("mcp", "detail")])
 
     async def test_batch_limit_still_replies_to_every_tool_call(self):
