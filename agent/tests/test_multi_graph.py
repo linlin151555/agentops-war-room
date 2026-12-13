@@ -10,13 +10,13 @@ import httpx
 from langchain_core.messages import AIMessage
 from mcp import Client
 
-from agent import multi_graph, workflow
+from agent.investigation import multi_graph, workflow
 from agent.mcp_server import build_server
-from agent.multi_evidence import FOLLOWUP_TASK
-from agent.reporting import save_report
+from agent.investigation.multi_evidence import FOLLOWUP_TASK
+from agent.investigation.reporting import save_report
 from agent.storage import EvidenceStore
 from agent.tests.fixtures import END, START, TRACE_ID, draft, incident, log_payload, metric_payload, trace_payload
-from agent.trajectory import InvestigationTrace
+from agent.investigation.trajectory import InvestigationTrace
 from app.observability.queries import EvidenceClient
 
 
@@ -174,7 +174,7 @@ class MultiGraphTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_exhausted_budget_skips_followup_and_saves_report(self):
         self.log_rows = [{"event": "payment_timeout", "trace_id": TRACE_ID}]
-        with patch("agent.multi_evidence.MAX_TOOL_ATTEMPTS", 3):
+        with patch("agent.investigation.multi_evidence.MAX_TOOL_ATTEMPTS", 3):
             result, _, events = await self.run_graph()
         self.assertIsNone(result["followup_plan"])
         self.assertNotIn(FOLLOWUP_TASK, result["branch_results"])

@@ -3,7 +3,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from agent.reporting import parse_draft, save_report, validate_references
+from agent.investigation.reporting import parse_draft, save_report, validate_references
 from agent.storage import EvidenceStore
 from agent.tests.fixtures import END, START, draft, incident, metric_payload
 

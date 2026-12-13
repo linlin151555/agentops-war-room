@@ -11,7 +11,7 @@ from pydantic import Field
 
 from mcp.server import MCPServer
 
-from agent.projection import LOG_FIELDS, MAX_TRACE_CANDIDATES, SPAN_FIELDS, model_evidence
+from agent.investigation.projection import LOG_FIELDS, MAX_TRACE_CANDIDATES, SPAN_FIELDS, model_evidence
 from agent.schemas import BUSINESS_EVENTS, MAX_LOG_ROWS, Evidence, ServiceName, validate_log_query
 from agent.storage import ROOT, EvidenceStore
 from app.observability.queries import EvidenceClient, log_rows, trace_spans, window

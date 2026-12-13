@@ -71,7 +71,7 @@ if __name__ == "__main__":
     from langchain_core.messages import HumanMessage, SystemMessage
 
     from agent.schemas import now_utc, IncidentCreate
-    from agent.prompts import build_investigation_messages
+    from agent.investigation.prompts import build_investigation_messages
 
     end = now_utc()
     start = end - timedelta(minutes=5)

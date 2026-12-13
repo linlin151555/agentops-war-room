@@ -3,14 +3,14 @@
 import asyncio
 import os
 
-from agent.graph import MAX_ROUNDS, MAX_TOOLS, run_investigation as run_single
-from agent.model import build_model
-from agent.multi_evidence import MAX_TOOL_ATTEMPTS
-from agent.multi_graph import run_multi_investigation
-from agent.reporting import save_report
+from agent.investigation.graph import MAX_ROUNDS, MAX_TOOLS, run_investigation as run_single
+from agent.investigation.model import build_model
+from agent.investigation.multi_evidence import MAX_TOOL_ATTEMPTS
+from agent.investigation.multi_graph import run_multi_investigation
+from agent.investigation.reporting import save_report
 from agent.schemas import IncidentCreate
 from agent.storage import EvidenceStore
-from agent.trajectory import InvestigationTrace
+from agent.investigation.trajectory import InvestigationTrace
 
 
 class WorkflowConfigurationError(ValueError):

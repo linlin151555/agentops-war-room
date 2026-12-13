@@ -18,11 +18,11 @@
 
 | 文件 | 重点看什么 | 本周如何使用 |
 | --- | --- | --- |
-| [graph.py](../../agent/graph.py) | `run_investigation()`、`run_mcp_tool()`、`record_tool_event()`、报告节点 | 保留单 Agent 对照，在共用调查入口选择工作流。 |
-| [state.py](../../agent/state.py) | `InvestigationState`、`InvestigationProgress`、消息字段的 `add_messages` | 理解图状态更新和 Reducer。当前证据字典、工具错误和计数由串行节点更新。 |
+| [graph.py](../../agent/investigation/graph.py) | `run_investigation()`、`run_mcp_tool()`、`record_tool_event()`、报告节点 | 保留单 Agent 对照，在共用调查入口选择工作流。 |
+| [state.py](../../agent/investigation/state.py) | `InvestigationState`、`InvestigationProgress`、消息字段的 `add_messages` | 理解图状态更新和 Reducer。当前证据字典、工具错误和计数由串行节点更新。 |
 | [mcp_client.py](../../agent/mcp_client.py) 与 [mcp_server.py](../../agent/mcp_server.py) | 连接作用域、四个工具、Trace ID、证据归属和时间窗校验、服务端归档锁 | 每次调查复用一个 MCP 会话，专家沿用已校验的证据。 |
-| [storage.py](../../agent/storage.py) 与 [projection.py](../../agent/projection.py) | 稳定证据 ID、归档去重、模型可见字段、投影大小 | 聚合使用现有 ID 和字段，报告继续引用同一份原始证据。 |
-| [reporting.py](../../agent/reporting.py) 与 [service.py](../../agent/service.py) | 报告输入、引用校验、降级报告、超时计数和 API 生命周期 | 多 Agent 输出同一套可保存的调查结果，复用状态查询和报告下载。 |
+| [storage.py](../../agent/storage.py) 与 [projection.py](../../agent/investigation/projection.py) | 稳定证据 ID、归档去重、模型可见字段、投影大小 | 聚合使用现有 ID 和字段，报告继续引用同一份原始证据。 |
+| [reporting.py](../../agent/investigation/reporting.py) 与 [service.py](../../agent/investigation/service.py) | 报告输入、引用校验、降级报告、超时计数和 API 生命周期 | 多 Agent 输出同一套可保存的调查结果，复用状态查询和报告下载。 |
 | [test_graph.py](../../agent/tests/test_graph.py) 与 [联调脚本](../../agent/scripts/README.md) | 假模型的工具回执测试、真实场景和固定时间窗 | 先验证调度与聚合，再用已有实验流程验证真实数据。 |
 
 开始前保留一份单 Agent 的正常输出，记录运行命令和模型配置。第 4 周已有的调查归档可以用作阅读示例。正式对照时，重新选取仍可查询的固定时间窗。
@@ -31,13 +31,13 @@
 
 | 顺序 | 建议文件 | 做到什么就能继续 |
 | --- | --- | --- |
-| A | 新增 `agent/multi_state.py`、`agent/multi_graph.py` | 规则 Supervisor 下发两项任务，假专家返回结果，两条并行分支准确合流。 |
-| B | 新增 `agent/experts.py` | 两位专家用同一 MCP 会话查询和归档。从固定工具计划起步，再加入独立的角色上下文与有限决策。 |
+| A | 新增 `agent/investigation/multi_state.py`、`agent/investigation/multi_graph.py` | 规则 Supervisor 下发两项任务，假专家返回结果，两条并行分支准确合流。 |
+| B | 新增 `agent/investigation/experts.py` | 两位专家用同一 MCP 会话查询和归档。从固定工具计划起步，再加入独立的角色上下文与有限决策。 |
 | C | 扩充 `multi_graph.py`，复用 `reporting.py` | 聚合可核验的证据，一条分支失败时仍能成报告，必要时只补查一轮。 |
 | D | 接回 `graph.py` 的调查入口，扩充现有事件记录 | 单 Agent 和多 Agent 都能用原有 CLI 与 API，实际执行路径可从归档确认。 |
 | E | 新增 `agent/tests/test_multi_graph.py`，整理对照记录 | 模拟并行、局部失败和预算边界，再完成至少一组真实对照。 |
 
-一开始把 Supervisor、聚合和补查条件放在 `multi_graph.py` 就足够。专家工具执行与图路由分开。共享归档、工具或报告逻辑从现有模块调用，两个图之间保持单向依赖。若需要把 [graph.py](../../agent/graph.py) 内部的助手函数给两个图通用，可以提取到相应的共享模块。
+一开始把 Supervisor、聚合和补查条件放在 `multi_graph.py` 就足够。专家工具执行与图路由分开。共享归档、工具或报告逻辑从现有模块调用，两个图之间保持单向依赖。若需要把 [graph.py](../../agent/investigation/graph.py) 内部的助手函数给两个图通用，可以提取到相应的共享模块。
 
 ## 4. 阶段 A：先跑通分工、并行和合流
 
@@ -219,4 +219,4 @@ $env:AGENT_WORKFLOW = 'multi'
 - [ ] 轨迹能对应到专家、工具、耗时、用量和错误。
 - [ ] 完成一组同窗口对照，保存报告和人工判定。
 
-今天从 A 开始。先写 `agent/multi_state.py` 和 `agent/multi_graph.py`，让两个假专家分别返回指标证据和一条日志失败回执。你能解释这两条更新如何经 Reducer 到达聚合节点，就可以接入真实 MCP。
+今天从 A 开始。先写 `agent/investigation/multi_state.py` 和 `agent/investigation/multi_graph.py`，让两个假专家分别返回指标证据和一条日志失败回执。你能解释这两条更新如何经 Reducer 到达聚合节点，就可以接入真实 MCP。

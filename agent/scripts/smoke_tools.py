@@ -2,7 +2,7 @@
 
 import argparse
 
-from agent.graph import run_tool
+from agent.investigation.graph import run_tool
 from agent.scripts._smoke import add_window_arguments, check_archive, parse_incident
 from agent.storage import EvidenceStore
 

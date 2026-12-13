@@ -12,16 +12,16 @@ from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from langgraph.graph import END, START, StateGraph
 from mcp import Client, MCPError
 
-from agent.model import TOOL_REGISTRY, build_agent_model, build_model
-from agent.prompts import REPORT_SYSTEM_PROMPT, build_investigation_messages
-from agent.projection import LOG_FIELDS, MAX_TRACE_CANDIDATES, SPAN_FIELDS, model_evidence, model_json
-from agent.reporting import save_report
+from agent.investigation.model import TOOL_REGISTRY, build_agent_model, build_model
+from agent.investigation.prompts import REPORT_SYSTEM_PROMPT, build_investigation_messages
+from agent.investigation.projection import LOG_FIELDS, MAX_TRACE_CANDIDATES, SPAN_FIELDS, model_evidence, model_json
+from agent.investigation.reporting import save_report
 from agent.schemas import BUSINESS_EVENTS, Evidence, IncidentCreate, now_utc
-from agent.state import InvestigationProgress, InvestigationState
+from agent.investigation.state import InvestigationProgress, InvestigationState
 from agent.storage import EvidenceStore
 from app.observability.queries import log_rows, trace_spans
 from agent.mcp_client import call_evidence, open_mcp_client
-from agent.trajectory import InvestigationTrace, append_event, invoke_model, trace_call
+from agent.investigation.trajectory import InvestigationTrace, append_event, invoke_model, trace_call
 
 
 MAX_ROUNDS = 4

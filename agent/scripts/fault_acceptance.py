@@ -13,7 +13,7 @@ from agent.config import MODEL_API_KEY, PROJECT_ROOT
 from agent.schemas import IncidentCreate, now_utc
 from agent.scripts.diagnose import run_diagnosis
 from agent.storage import EvidenceStore, json_bytes, write_atomic
-from agent.workflow import resolve_workflow
+from agent.investigation.workflow import resolve_workflow
 
 
 EVALUATION_DIR = PROJECT_ROOT / "artifacts" / "evaluation" / "week04"

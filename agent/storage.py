@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from uuid import uuid4
 
-from agent.projection import model_evidence
+from agent.investigation.projection import model_evidence
 from agent.schemas import Evidence, ServiceName
 from app.observability.queries import window
 

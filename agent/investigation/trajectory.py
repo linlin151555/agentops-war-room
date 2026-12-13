@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from agent.config import MODEL_NAME
 from agent.schemas import now_utc
-from agent.state import InvestigationProgress
+from agent.investigation.state import InvestigationProgress
 from agent.storage import EvidenceStore
 
 

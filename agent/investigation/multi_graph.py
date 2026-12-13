@@ -8,17 +8,17 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.graph import END, START, StateGraph
 
-from agent.experts import ExpertRun, InvestigationTools, run_expert
-from agent.multi_evidence import FOLLOWUP_TASK, aggregate_evidence, evidence_associations, plan_followup
-from agent.projection import model_evidence, model_json
-from agent.prompts import REPORT_SYSTEM_PROMPT
-from agent.reporting import ReportDraft, ReportInput, evidence_finding, save_report
+from agent.investigation.experts import ExpertRun, InvestigationTools, run_expert
+from agent.investigation.multi_evidence import FOLLOWUP_TASK, aggregate_evidence, evidence_associations, plan_followup
+from agent.investigation.projection import model_evidence, model_json
+from agent.investigation.prompts import REPORT_SYSTEM_PROMPT
+from agent.investigation.reporting import ReportDraft, ReportInput, evidence_finding, save_report
 from agent.mcp_client import open_mcp_client
-from agent.model import build_model
-from agent.multi_state import ExpertName, MultiInvestigationState, PlannedTask
+from agent.investigation.model import build_model
+from agent.investigation.multi_state import ExpertName, MultiInvestigationState, PlannedTask
 from agent.schemas import IncidentCreate, now_utc
 from agent.storage import EvidenceStore
-from agent.trajectory import InvestigationTrace, invoke_model
+from agent.investigation.trajectory import InvestigationTrace, invoke_model
 
 
 METRICS_TASK = "initial:metrics"

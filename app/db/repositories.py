@@ -87,5 +87,28 @@ class PaymentRepository:
     async def set_faults(self, faults: FaultSettings):
         async with self.db.sessions.begin() as session:
             await session.execute(update(FaultRow).where(FaultRow.id == 1).values(
-                delay_ms=round(faults.delay_seconds * 1000), decline_payments=faults.decline_payments,
-                db_hold_ms=round(faults.db_hold_seconds * 1000)))
+                delay_ms=round(faults.delay_seconds * 1000),
+                decline_payments=faults.decline_payments,
+                db_hold_ms=round(faults.db_hold_seconds * 1000))
+            )
+
+
+    async def restore_delay(
+        self,
+        expected_delay_seconds: float,
+    ) -> bool:
+        expected_ms = round(expected_delay_seconds * 1000)
+
+        async with self.db.sessions.begin() as session:
+            result = await session.execute(
+                update(FaultRow)
+                .where(
+                    FaultRow.id == 1,
+                    FaultRow.delay_ms == expected_ms,
+                    FaultRow.decline_payments.is_(False),
+                    FaultRow.db_hold_ms == 0,
+                )
+                .values(delay_ms=0)
+            )
+
+        return result.rowcount == 1

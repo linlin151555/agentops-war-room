@@ -1,6 +1,7 @@
 -r requirements-dev.txt
 langchain>=1,<2
 langgraph>=1,<2
+langgraph-checkpoint-sqlite
 mcp>=2,<3
 langchain-openai>=1,<2
 python-dotenv>=1,<2

@@ -1,11 +1,13 @@
 """Run: python -m uvicorn app.payment:app --host 127.0.0.1 --port 8002."""
 
+import os
 import asyncio
 import hmac
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, Response
 from sqlalchemy.exc import TimeoutError as PoolTimeout
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.common import ApiError, configure_http, request_id_context, utc_now
 from app.models import FaultSettings, Payment, PayRequest
@@ -13,6 +15,19 @@ from app.db.database import Database
 from app.db.repositories import PaymentRepository
 from app.settings import Settings
 from app.observability.telemetry import Telemetry
+
+
+class RestoreDelayRequest(BaseModel):
+    model_config = ConfigDict(
+        extra="forbid",
+        strict=True,
+    )
+
+    expected_delay_seconds: float = Field(
+        gt=0,
+        le=10,
+        allow_inf_nan=False,
+    )
 
 
 def create_app(*, lab_mode: bool = False, lab_token: str = "", database_url: str | None = None,
@@ -101,8 +116,11 @@ def create_app(*, lab_mode: bool = False, lab_token: str = "", database_url: str
                 raise ApiError(403, "LAB_FORBIDDEN", "实验开关需要有效的 X-Lab-Token")
 
         @app.get("/lab/faults", response_model=FaultSettings)
-        async def get_faults(request: Request):
+        async def get_faults(request: Request,response: Response):
             authorize(request)
+            response.headers["X-Lab-Environment"] = (
+                os.getenv("LAB_ENVIRONMENT", "unmarked")
+            )
             return await control_repo.faults()
 
         @app.put("/lab/faults", response_model=FaultSettings)
@@ -110,6 +128,44 @@ def create_app(*, lab_mode: bool = False, lab_token: str = "", database_url: str
             authorize(request)
             await control_repo.set_faults(body)
             logger.info("faults_changed", extra={"fields": body.model_dump()})
+            return await control_repo.faults()
+
+        @app.put("/lab/faults/restore-delay", response_model=FaultSettings)
+        async def restore_delay(
+            body: RestoreDelayRequest,
+            request: Request,
+        ):
+            authorize(request)
+
+            if os.getenv("LAB_ENVIRONMENT") != "lab-primary":
+                raise ApiError(
+                    403,
+                    "WRONG_LAB_ENVIRONMENT",
+                    "当前环境未启用目标恢复接口",
+                )
+
+            changed = await control_repo.restore_delay(
+                body.expected_delay_seconds
+            )
+
+            if not changed:
+                raise ApiError(
+                    409,
+                    "FAULT_STATE_CONFLICT",
+                    "目标故障配置已发生变化",
+                )
+
+            logger.info(
+                "payment_delay_restored",
+                extra={
+                    "fields": {
+                        "expected_delay_seconds":
+                            body.expected_delay_seconds,
+                        "delay_seconds": 0,
+                    }
+                },
+            )
+
             return await control_repo.faults()
 
     telemetry.install(app)

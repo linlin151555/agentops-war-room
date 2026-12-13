@@ -11,11 +11,11 @@ from mcp_types import CONNECTION_CLOSED
 from openai import OpenAIError
 
 from agent.mcp_client import call_evidence
-from agent.multi_state import BranchResult, ExpertName, PlannedTask
-from agent.projection import model_evidence, model_json
+from agent.investigation.multi_state import BranchResult, ExpertName, PlannedTask
+from agent.investigation.projection import model_evidence, model_json
 from agent.schemas import Evidence, IncidentCreate
 from agent.storage import EvidenceStore
-from agent.trajectory import InvestigationTrace, invoke_model, trace_call
+from agent.investigation.trajectory import InvestigationTrace, invoke_model, trace_call
 
 
 logger = logging.getLogger(__name__)

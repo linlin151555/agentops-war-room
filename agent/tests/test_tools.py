@@ -7,8 +7,8 @@ from unittest.mock import patch
 
 import httpx
 
-from agent.graph import model_evidence, run_tool
-from agent.projection import MAX_MODEL_EVIDENCE_BYTES, model_json
+from agent.investigation.graph import model_evidence, run_tool
+from agent.investigation.projection import MAX_MODEL_EVIDENCE_BYTES, model_json
 from agent.storage import EvidenceStore
 from agent.tests.fixtures import END, START, TRACE_ID, incident, log_payload, metric_payload
 from app.observability.queries import EvidenceClient, MAX_EVIDENCE_RESPONSE_BYTES, ResponseTooLargeError

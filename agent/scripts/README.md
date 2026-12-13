@@ -1,6 +1,6 @@
 # Agent 联调脚本
 
-从项目根目录运行。下表命令都可以加 `--help` 查看参数，它们直接使用本地监控栈，War Room API 可以保持关闭。
+从项目根目录运行。下表的调查脚本可以加 `--help` 查看参数，War Room API 可以保持关闭。[第 6 周恢复验收](#第-6-周恢复验收)需要单独运行 API。
 
 | 脚本 | 测试什么 | 需要 GLM |
 | --- | --- | --- |
@@ -97,3 +97,100 @@ $sample = Get-Content -Raw -Encoding UTF8 'artifacts/evaluation/week04/window_�
 打开终端打印的 `artifacts/evaluation/week05/comparison_*.json`。每轮包含报告状态、工具和模型调用次数、Token 用量、耗时、通过程序校验的去重引用数和证据缺口。SDK 缺少用量时显示 `null`。某轮失败或超时时仍记录实际进度，并继续另一轮。任一轮未完成或报告未通过校验时，命令返回非零退出码。
 
 人工对照两份报告后，在每轮 `manual_judgment` 填写「正确」「部分正确」「错误」或「证据不足」，并在 `comparison_notes` 记录差异。程序核对的是引用的归档完整性，人工判断的是引用是否支持诊断结论。 [第 5 周对照说明](../../docs/agent/第5周_多Agent分工与证据聚合_动手实现指南.md#83-记录对照结果)
+
+## 第 6 周恢复验收
+
+[recovery_acceptance.py](recovery_acceptance.py) 仅用于独占的本地实验栈，会创建真实实验订单、注入 5 秒 Payment 延迟，并在批准后触发恢复。准备和审批分两次运行，脚本不会自动批准。拒绝或中途退出可能保留故障，请先检查当前配置。不要同时运行其他故障实验，日志按实验时间窗统计，无法区分其他人同期的恢复操作。
+
+确保已配置模型、`artifacts/recovery/verify.env` 和本地 `artifacts/recovery/api-token.local`。主栈的 Order 等待时间应为 3 秒。先启动两个项目并确认服务健康。
+
+```powershell
+docker compose up -d --build
+$verifyArgs = @("compose", "--env-file", ".\artifacts\recovery\verify.env", "-p", "agentops-week06-verify", "-f", ".\compose.verify.yaml")
+docker @verifyArgs build migrate
+docker @verifyArgs up -d --no-build --wait --wait-timeout 120 order
+```
+
+在两个窗口分别设置以下变量。第一个窗口启动 API。未设置 `WAR_ROOM_MODE` 时只提供调查服务。更新代码后请先重启旧 API。`prepare` 在注入故障前会带 Token 请求 `GET /recovery/status`，确认 API 以 `lab-primary` 启动，再检查验证容器。若返回 503，请检查 API 窗口的模式和身份配置。若返回 404，请核对 API 版本和端口。
+
+```powershell
+$env:WAR_ROOM_MODE = "lab-primary"
+$env:WAR_ROOM_TOKEN = (Get-Content .\artifacts\recovery\api-token.local -Raw).Trim()
+$env:WAR_ROOM_ACTOR = "lin"
+$env:AGENT_TOOL_TRANSPORT = "mcp"
+$env:PYTHONUTF8 = "1"
+```
+
+```powershell
+.\venv\Scripts\python.exe -m uvicorn agent.api:app --host 127.0.0.1 --port 8010 --workers 1
+```
+
+第二个窗口执行准备命令。该命令在目标栈先发 6 笔健康订单，再注入延迟并发 6 笔故障订单，随后创建事件、启动调查与独立验证。只有待审批状态且证据匹配本次故障请求时才成功退出。
+
+```powershell
+.\venv\Scripts\python.exe -m agent.scripts.recovery_acceptance prepare --inject-delay
+```
+
+### 1. 找到本次任务，查看待审批方案
+
+继续在第二个 PowerShell 窗口、项目根目录操作。换了窗口就先重新设置上面的环境变量，保持 API 运行。**已有任务编号就从这里继续，不要重跑 `prepare`**，否则会再次注入延迟并创建新任务。
+
+在 `prepare` 输出中找到「恢复任务 rem_…」。执行下面第一行后，粘贴 `rem_` 开头的完整编号并回车，不带「恢复任务」、引号或 `.json`。如果当前窗口的 `$rid` 已经正确，可以跳过第一行。
+
+```powershell
+$rid = (Read-Host "粘贴 prepare 输出的完整恢复任务编号").Trim()
+```
+
+下面的命令只读取原始验收记录 `<rid>.json`，不会提交审批。带 `_approve_` 或 `_reject_` 的文件记录某次提交尝试，不能用来代替原始记录。
+
+```powershell
+$digest = $null
+$record = Get-Content -LiteralPath ".\artifacts\evaluation\week06\$rid.json" -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+$task = $record.pending
+$task.plan | ConvertTo-Json -Depth 8
+$task.verification | Select-Object verification_id, passed, reason, plan_digest | Format-List
+Write-Output ".\artifacts\investigations\$($task.investigation_id)\report.json"
+```
+
+核对 `target_environment` 和 `target` 指向本次主实验栈的 Payment，`expected_before` 到 `desired_after` 只把 `delay_seconds` 从 5 改回 0。对照上面打印的调查报告路径，检查 `evidence_ids`、`matched_request_id` 和方案理由。确认独立验证 `passed` 为 `True`。原始记录是准备时的快照，提交时脚本还会向 API 核对当前任务。
+
+### 2. 从同一份记录读取方案摘要
+
+`plan_digest` 是标识这版方案的 64 位十六进制字符串。**无需手填摘要，也不用输入 1 或 0**。运行下面整块，PowerShell 会把完整值存入 `$digest`。它只用于指定你审阅的方案，批准或拒绝由下一步的子命令决定。
+
+```powershell
+if ($record.remediation_id -cne $rid -or $record.outcome -ne "waiting_approval" -or
+    $record.binding.plan_digest -cnotmatch '^[0-9a-f]{64}$' -or
+    $record.binding.plan_digest -cne $task.plan.plan_digest -or
+    $record.binding.plan_digest -cne $task.verification.plan_digest) {
+    throw "请停止操作，核对任务编号、原始记录和方案摘要"
+}
+$digest = $record.binding.plan_digest
+Write-Output $digest
+```
+
+应看到一整串与 `plan_digest` 一致的字符。若报错或没有输出，先停在这里。
+
+### 3. 批准或拒绝，只执行其中一条
+
+**批准**会触发主实验栈的真实恢复。确认方案符合预期后，整行复制，包括末尾的 `"$digest"`。
+
+```powershell
+.\venv\Scripts\python.exe -m agent.scripts.recovery_acceptance approve "$rid" --digest "$digest"
+```
+
+**拒绝**会保留故障。如果决定拒绝，只运行下面这条。
+
+```powershell
+.\venv\Scripts\python.exe -m agent.scripts.recovery_acceptance reject "$rid" --digest "$digest"
+```
+
+| 看到的提示 | 如何处理 |
+| --- | --- |
+| `argument --digest: expected one argument` | 命令在 `--digest` 处结束，或变量为空。参数解析失败，尚未提交。重新执行第 2 步，再复制完整命令。 |
+| `请使用审核过的完整方案摘要` | 传入的值与原始记录不一致。检查 `$rid`，再从对应记录读取摘要。 |
+| `任务内容已变化，停止提交` | 停止重试，重新审阅 API 中的当前方案和验证结果。 |
+
+成功时，批准应打印 `completed Payment 恢复写入次数 1`，拒绝应打印 `rejected Payment 恢复写入次数 0`。
+
+脚本会重提相同决定核对幂等性。批准要求复核通过、配置回到健康基线、Payment 日志中成功恢复一次。拒绝要求保持延迟、没有执行记录、成功恢复零次。结果和失败现场分开保存在 `artifacts/evaluation/week06/`。脚本不会清理或重置栈。若实验结束后仍有故障，先用 `python -m app.scripts.lab status` 核对，确认没有其他开关需要保留且无待执行任务时才可手工运行 `python -m app.scripts.lab recover`，该命令会重置三个开关。

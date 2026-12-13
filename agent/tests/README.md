@@ -15,6 +15,20 @@ Set-Location 'E:\Agent_demo\agentops-war-room'
 & .\venv\Scripts\python.exe -m unittest -v agent.tests.test_service_api
 ```
 
+## 第 6 周恢复回归
+
+在项目根目录运行，不需要 Docker、真实订单或模型密钥。
+
+```powershell
+.\venv\Scripts\python.exe -m unittest -v agent.tests.test_recovery app.tests.test_recovery
+```
+
+- [恢复策略和 API](test_recovery.py) 使用临时调查目录、业务 SQLite 和 LangGraph Checkpoint。测试选择 `lab-primary` 构图，替换外部调查、MCP、Docker 和目标客户端，保持与实际 API 相同的图和持久化路径逻辑。另测默认关闭恢复、拒绝旧模式、预检鉴权和验证配置路径。覆盖动作白名单、归档归属和哈希、审批身份、错误摘要、并发批准、拒绝、验证失败、目标变化、请求超时以及复核失败。
+- `test_resume_after_approval_commit` 在审批提交后跳过调度，重开 FastAPI 生命周期验证补偿。用例 `test_crash_after_put_before_checkpoint` 在独立子进程模拟目标写入后强制退出，再打开原数据库。应只回读和复核，不得再次 PUT。退出码 73 是该子进程预设的断点。
+- [Payment 条件写入](../../app/tests/test_recovery.py) 使用临时迁移数据库和实际 ASGI 路由，覆盖错误凭据、环境、延迟不符、其他故障开关、非法字段、成功恢复与重复写入冲突。
+
+这些测试没有访问目标实验栈。真实订单和 Payment 日志的检查见[第 6 周验收步骤](../scripts/README.md#第-6-周恢复验收)。
+
 ## 各文件验证什么
 
 | 文件 | 验证内容 |

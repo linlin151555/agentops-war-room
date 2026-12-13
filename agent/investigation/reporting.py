@@ -8,7 +8,7 @@ from typing import Literal, NotRequired, TypedDict
 from pydantic import Field, ValidationError
 
 from agent.schemas import Evidence, IncidentCreate, StrictModel, now_utc
-from agent.state import InvestigationState
+from agent.investigation.state import InvestigationState
 from agent.storage import EvidenceStore, json_bytes, write_atomic
 
 

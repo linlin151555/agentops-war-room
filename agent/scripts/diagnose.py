@@ -7,8 +7,8 @@ import json
 from agent.schemas import IncidentCreate
 from agent.scripts._smoke import add_window_arguments, check_archive, parse_incident
 from agent.storage import EvidenceStore
-from agent.trajectory import InvestigationTrace
-from agent.workflow import WorkflowConfigurationError, resolve_workflow, run_investigation
+from agent.investigation.trajectory import InvestigationTrace
+from agent.investigation.workflow import WorkflowConfigurationError, resolve_workflow, run_investigation
 
 
 def run_diagnosis(

@@ -9,11 +9,11 @@ import httpx
 from langchain_core.messages import AIMessage, ToolMessage
 from mcp import Client
 
-from agent import graph, workflow
+from agent.investigation import graph, workflow
 from agent.mcp_server import build_server
 from agent.storage import EvidenceStore
 from agent.tests.fixtures import END, START, TRACE_ID, draft, incident, metric_payload, trace_payload
-from agent.trajectory import InvestigationTrace
+from agent.investigation.trajectory import InvestigationTrace
 from app.observability.queries import EvidenceClient
 
 

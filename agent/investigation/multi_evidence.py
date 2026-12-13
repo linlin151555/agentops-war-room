@@ -2,8 +2,8 @@
 
 import json
 
-from agent.multi_state import FollowupPlan, MultiInvestigationState
-from agent.reporting import verified_raw_ref
+from agent.investigation.multi_state import FollowupPlan, MultiInvestigationState
+from agent.investigation.reporting import verified_raw_ref
 from agent.schemas import Evidence
 from agent.storage import EvidenceStore
 

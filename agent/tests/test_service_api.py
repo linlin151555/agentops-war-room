@@ -11,10 +11,10 @@ import httpx
 from anyio import current_time
 from langchain_core.messages import AIMessage
 
-from agent import graph, multi_graph, workflow
+from agent.investigation import graph, multi_graph, workflow
 from agent.api import app
-from agent.experts import InvestigationTools
-from agent.service import InvestigationService
+from agent.investigation.experts import InvestigationTools
+from agent.investigation.service import InvestigationService
 from agent.storage import EvidenceStore, json_bytes, write_atomic
 from agent.tests.fixtures import END, START, draft, incident, metric_payload
 
@@ -65,7 +65,7 @@ class ServiceApiTests(unittest.IsolatedAsyncioTestCase):
 
         first, another = await self.create_incident(), await self.create_incident()
         request_key = str(uuid4())
-        with patch("agent.service.run_investigation", scripted_investigation):
+        with patch("agent.investigation.service.run_investigation", scripted_investigation):
             response = await self.start_investigation(first, request_key)
             self.assertEqual(response.status_code, 202)
             job_id = response.json()["investigation_id"]
@@ -120,8 +120,8 @@ class ServiceApiTests(unittest.IsolatedAsyncioTestCase):
             raise RuntimeError("fake failure")
 
         incident_id = await self.create_incident()
-        with patch("agent.service.run_investigation", failing_investigation):
-            with self.assertLogs("agent.service", level="ERROR") as logs:
+        with patch("agent.investigation.service.run_investigation", failing_investigation):
+            with self.assertLogs("agent.investigation.service", level="ERROR") as logs:
                 begun = await self.start_investigation(incident_id, str(uuid4()))
                 await asyncio.wait_for(self.service.task, timeout=3)
         job_id = begun.json()["investigation_id"]
@@ -145,7 +145,7 @@ class ServiceApiTests(unittest.IsolatedAsyncioTestCase):
             graph.TOOL_REGISTRY, {"query_metrics": lambda service_name, start, end: metric_payload("1")},
         ), patch.object(graph, "build_agent_model", return_value=decision), patch.object(
             graph, "build_model", return_value=report_model,
-        ), self.assertLogs("agent.graph", level="WARNING"):
+        ), self.assertLogs("agent.investigation.graph", level="WARNING"):
             begun = await self.start_investigation(incident_id, str(uuid4()))
             await asyncio.wait_for(self.service.task, timeout=3)
 

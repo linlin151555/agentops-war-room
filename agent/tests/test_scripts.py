@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import AsyncMock, patch
 
-from agent import workflow
+from agent.investigation import workflow
 from agent.scripts import compare_workflows, diagnose, fault_acceptance
 from agent.storage import EvidenceStore, json_bytes, write_atomic
 from agent.tests.fixtures import END, START, draft, incident, metric_payload

@@ -15,14 +15,14 @@ from agent.config import (
     MODEL_TIMEOUT_SECONDS,
     PROJECT_ROOT,
 )
-from agent.graph import MAX_ROUNDS, MAX_TOOLS
-from agent.multi_evidence import MAX_TOOL_ATTEMPTS
+from agent.investigation.graph import MAX_ROUNDS, MAX_TOOLS
+from agent.investigation.multi_evidence import MAX_TOOL_ATTEMPTS
 from agent.schemas import IncidentCreate
 from agent.scripts._smoke import add_window_arguments, parse_incident
-from agent.service import DEADLINE_SECONDS
+from agent.investigation.service import DEADLINE_SECONDS
 from agent.storage import EvidenceStore, json_bytes, write_atomic
-from agent.trajectory import InvestigationTrace
-from agent.workflow import complete_investigation, run_investigation
+from agent.investigation.trajectory import InvestigationTrace
+from agent.investigation.workflow import complete_investigation, run_investigation
 
 
 EVALUATION_DIR = PROJECT_ROOT / "artifacts" / "evaluation" / "week05"

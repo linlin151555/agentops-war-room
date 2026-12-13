@@ -1,0 +1,132 @@
+name: agentops-week06-verify
+
+x-app: &app
+  image: agentops-week06-verify:local
+  init: true
+  restart: "no"
+
+x-environment: &environment
+  DATABASE_URL: postgresql+asyncpg://verify_user:${VERIFY_DB_PASSWORD:?missing VERIFY_DB_PASSWORD}@postgres:5432/agentops_verify
+  TELEMETRY_ENABLED: "0"
+
+services:
+  postgres:
+    image: postgres:17.6
+    environment:
+      POSTGRES_USER: verify_user
+      POSTGRES_PASSWORD: ${VERIFY_DB_PASSWORD:?missing VERIFY_DB_PASSWORD}
+      POSTGRES_DB: agentops_verify
+    volumes:
+      - verify_pgdata:/var/lib/postgresql/data
+
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 5s
+
+  migrate:
+    <<: *app
+    build: .
+    environment: *environment
+    command: ["python", "-m", "alembic", "upgrade", "head"]
+
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  payment:
+    <<: *app
+
+    environment:
+      <<: *environment
+      LAB_MODE: "1"
+      LAB_TOKEN: ${VERIFY_LAB_TOKEN:?missing VERIFY_LAB_TOKEN}
+      DB_POOL_SIZE: "1"
+      DB_MAX_OVERFLOW: "0"
+      DB_POOL_TIMEOUT_SECONDS: "0.25"
+
+    command:
+      - python
+      - -m
+      - uvicorn
+      - app.payment:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8002"
+      - --no-proxy-headers
+      - --no-access-log
+
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/ready', timeout=2)"
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  order:
+    <<: *app
+
+    environment:
+      <<: *environment
+      PAYMENT_BASE_URL: http://payment:8002
+      PAYMENT_TIMEOUT_SECONDS: "3"
+
+    command:
+      - python
+      - -m
+      - uvicorn
+      - app.order:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8001"
+      - --no-proxy-headers
+      - --no-access-log
+
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      payment:
+        condition: service_healthy
+
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/ready', timeout=2)"
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  verifier:
+    <<: *app
+    profiles: ["verification"]
+
+    environment:
+      VERIFY_ENVIRONMENT: agentops-week06-verify
+      VERIFY_LAB_TOKEN: ${VERIFY_LAB_TOKEN:?missing VERIFY_LAB_TOKEN}
+
+    command:
+      - python
+      - -m
+      - app.scripts.verify_recovery
+
+networks:
+  default:
+    internal: true
+
+volumes:
+  verify_pgdata:
