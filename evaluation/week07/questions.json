@@ -1,0 +1,35 @@
+[
+  {
+    "doc": "order-payment-timeout", "section": "判断订单是否在等待支付时超时",
+    "direct": "Order 返回 504 时如何确认是等待支付超时？",
+    "rewrite": "创建订单卡住后网关报错，怎样证实是等付款结果时超过了期限？"
+  },
+  {
+    "doc": "payment-delay", "section": "核对同一次支付请求",
+    "direct": "如何按 request_id 关联 payment_timeout 和 Payment 的 request_completed？",
+    "rewrite": "下单等了很久，支付却稍后成功，该对哪两条日志？"
+  },
+  {
+    "doc": "payment-decline", "section": "区分业务拒付与技术异常",
+    "direct": "如何区分 Payment 业务拒付和技术异常？",
+    "rewrite": "付款接口 HTTP 请求成功，订单却显示付款失败，和网络超时有什么区别？"
+  },
+  {
+    "doc": "database-contention", "section": "识别数据库连接池等待超时",
+    "direct": "Payment 数据库连接池等待超时要查哪些日志和参数？",
+    "rewrite": "并发升高后支付报 503，怀疑拿不到数据库连接，怎么确认？"
+  },
+  {
+    "doc": "trace-gaps", "section": "使用日志关联跨服务请求",
+    "direct": "Trace 缺失时如何通过 request_id 关联跨服务日志？",
+    "rewrite": "Tempo 查不到完整链路，怎样把订单和付款两边的同一笔请求串起来？"
+  },
+  {
+    "doc": "recovery-post-check", "section": "判断订单交易是否恢复",
+    "direct": "恢复后如何按 post_check_criteria 判断订单交易是否恢复？",
+    "rewrite": "服务配置改回去了，怎么根据实际下单结果确认用户又能付款了？"
+  },
+  {"outside": "如何续签 Kubernetes 集群证书？"},
+  {"outside": "Redis 哨兵如何切换主节点？"},
+  {"outside": "如何用 Python 生成 Excel 数据透视表？"}
+]

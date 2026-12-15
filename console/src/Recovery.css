@@ -1,0 +1,45 @@
+.view-switch {
+  display: flex;
+  gap: 4px;
+  background: #edf2f8;
+  border-radius: 9px;
+  padding: 4px;
+  margin: 22px 0;
+}
+.view-switch button { flex: 1; background: transparent; border-color: transparent; color: #506582; }
+.view-switch [aria-pressed=true] { background: white; color: #1b50b0; box-shadow: 0 1px 4px #25457121; font-weight: 600; }
+.recovery, .review-modal { overflow-wrap: anywhere; }
+.recover-login { display: grid; gap: 10px; }
+.recover-login button { justify-self: start; }
+.recover-login h3, .recover-tools h3 { margin: 0; }
+.recover-tools { margin: 15px 0 5px; flex-wrap: wrap; }
+.recover-tools h3 { margin-right: auto; }
+.recovery select { margin-top: 16px; }
+.recovery h4 { margin: 20px 0 9px; border-top: 1px solid #e1e8f1; padding-top: 16px; font-size: 15px; }
+.recovery-summary { margin-top: 14px; background: #f4f7fc; border-radius: 8px; padding: 15px; }
+.recovery-summary p, .recovery .citations { margin-top: 8px; }
+.recovery-summary .status { background: #dbeafe; color: #204c9c; }
+.recovery-summary .completed { background: #daf6ea; color: #076146; }
+.recovery-summary :is(.verification_failed,.needs_review,.policy_rejected,.rejected) { color: #9b3226; background: #fee9e7; }
+.recovery-summary .waiting_approval { color: #8d520b; background: #ffeed2; }
+.recovery .job-link { text-align: left; max-width: 100%; font: 13px Consolas, monospace; }
+.recovery > details { margin: 10px 0; border-radius: 6px; background: #f5f8fc; padding: 10px 12px; }
+.recovery > details summary { cursor: pointer; color: #284e83; }
+.recovery pre { font-size: 13px; white-space: pre-wrap; max-height: 290px; overflow: auto; }
+.changes { width: 100%; border-collapse: collapse; table-layout: fixed; margin: 12px 0; font-size: 13px; }
+.changes th, .changes td { padding: 9px; text-align: left; border-bottom: 1px solid #e2e8f0; }
+.changes th { font-weight: 500; }
+.changes thead { color: #536782; background: #f6f8fb; }
+.changes .changed { background: #fff7e6; }
+.changes .changed td:last-child { font-weight: bold; color: #13624f; }
+.decision, .notice { background: #eff5ff; border-radius: 8px; margin-top: 16px; padding: 15px; color: #244b85; }
+.decision .actions, .review-modal .actions { margin-top: 16px; flex-wrap: wrap; }
+.review-modal { width: min(720px, 94vw); max-height: 88dvh; }
+.review-modal h2 { margin-bottom: 8px; }
+.review-modal button.commit { background: #b33223; color: white; border-color: #b33223; }
+.review-modal button.commit:hover:not(:disabled) { background: #962619; }
+@media (max-width: 520px) {
+  .recover-tools h3 { flex-basis: 100%; }
+  .recover-tools { justify-content: start; }
+  .changes th, .changes td { padding: 7px 4px; }
+}

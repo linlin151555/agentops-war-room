@@ -67,6 +67,33 @@ class Incident(IncidentCreate):
     created_at: AwareDatetime = Field(default_factory=now_utc)
 
 
+class InvestigationSummary(StrictModel):
+    """事件列表中的调查摘要。"""
+
+    investigation_id: str
+    status: Literal[
+        "queued",
+        "running",
+        "completed",
+        "failed",
+        "timed_out",
+    ]
+    workflow: Literal["single", "multi"]
+    updated_at: AwareDatetime
+
+
+class IncidentListItem(Incident):
+    """包含历史调查摘要的事件。"""
+
+    investigations: list[InvestigationSummary]
+
+
+class IncidentListResponse(StrictModel):
+    """事件列表接口响应。"""
+
+    items: list[IncidentListItem]
+
+
 class Evidence(StrictModel):
     """一次成功查询形成的证据记录。"""
 

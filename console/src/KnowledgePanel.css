@@ -1,0 +1,40 @@
+.library-entry { color: #e6efff; background: #213453; border-color: #496382; }
+.library-entry:not(:disabled):hover { background: #304c78; }
+.kb-dialog { width: min(740px, 94vw); max-height: 90dvh; }
+.kb-dialog > .row { padding-bottom: 14px; margin-bottom: 16px; border-bottom: 1px solid #e1e8f1; }
+.knowledge { min-width: 0; overflow-wrap: anywhere; }
+.knowledge h3 { margin: 0; }
+.knowledge textarea { display: block; margin-top: 12px; resize: vertical; }
+.kb-actions { flex-wrap: wrap; margin: 14px 0 10px; }
+.kb-actions label { display: flex; gap: 8px; align-items: center; }
+.kb-actions select { width: auto; padding: 8px; }
+.kb-over { color: #ae3325; }
+.kb-examples, .kb-result { border-top: 1px solid #dfe6f0; margin-top: 20px; padding-top: 18px; }
+.kb-examples button { display: block; text-align: left; width: 100%; margin-top: 8px; color: #254e8c; background: #f6f9ff; border-color: #e0e8f5; }
+.kb-message { margin-top: 12px; padding: 12px; border-radius: 8px; color: #214e83; background: #edf5ff; }
+.kb-message .link { margin-left: 10px; background: transparent; }
+.kb-result > h3 { margin-top: 14px; }
+.kb-result ol { padding: 0 0 0 22px; line-height: 1.9; }
+.kb-result li { margin: 9px 0; }
+.kb-result li::marker { font-weight: 600; color: #234fa0; }
+.kb-cite { color: #174dae; background: #eaf2ff; border: 0; margin-left: 4px; padding: 2px 6px; font: 600 13px/1.4 Consolas, monospace; }
+.kb-heading { margin: 20px 0 12px; flex-wrap: wrap; }
+.kb-result details { border: 1px solid #dce5f2; border-radius: 8px; margin-top: 9px; scroll-margin: 12px; }
+.kb-result details[open] { border-color: #8baee8; }
+.kb-result summary { display: grid; grid-template-columns: auto 1fr auto auto; align-items: center; gap: 10px; cursor: pointer; padding: 14px; }
+.kb-result summary::after { content: '＋'; color: #58708c; }
+.kb-result details[open] summary::after { content: '−'; }
+.kb-result summary small { display: block; margin-top: 3px; }
+.kb-rank, .kb-score { color: #215aca; font: 600 14px Consolas, monospace; }
+.kb-source { background: #f7faff; padding: 16px; border-radius: 0 0 8px 8px; }
+.kb-source p { white-space: pre-wrap; line-height: 1.8; margin-bottom: 14px; }
+.kb-source small { display: block; margin-top: 8px; }
+@media (max-width: 540px) {
+  .view-switch button { padding: 8px 1px; font-size: 13px; }
+  .library-entry { padding: 7px; font-size: 13px; }
+  header h1 { gap: 5px; font-size: 16px; }
+  .kb-result summary { padding: 10px; gap: 6px; }
+  .kb-dialog { padding: 16px; }
+  .kb-actions .actions { width: 100%; }
+  .kb-actions .actions button { flex: 1; }
+}

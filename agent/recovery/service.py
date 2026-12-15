@@ -212,6 +212,17 @@ class RecoveryService:
             reason,
         )
 
+    async def list_by_incident(
+        self,
+        incident_id: str,
+    ) -> list[dict]:
+        """获取指定事件的恢复任务摘要。"""
+
+        return await asyncio.to_thread(
+            self.store.list_tasks_by_incident,
+            incident_id,
+        )
+
     async def get(self, remediation_id: str) -> dict:
         task = self.store.get_task(remediation_id)
 

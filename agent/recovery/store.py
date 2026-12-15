@@ -352,6 +352,31 @@ class RecoveryStore:
 
         return dict(row) if row is not None else None
 
+    def list_tasks_by_incident(
+        self,
+        incident_id: str,
+    ) -> list[dict]:
+        """查询指定事件的全部恢复任务，包括已经结束的任务。"""
+
+        with closing(self.connect()) as conn:
+            rows = conn.execute(
+                """
+                SELECT
+                    remediation_id,
+                    incident_id,
+                    status,
+                    stop_reason,
+                    created_at,
+                    updated_at
+                FROM remediations
+                WHERE incident_id = ?
+                ORDER BY updated_at DESC, remediation_id DESC
+                """,
+                (incident_id,),
+            ).fetchall()
+
+        return [dict(row) for row in rows]
+
     def find_task_by_key(self, request_key: str) -> dict | None:
         with closing(self.connect()) as conn:
             row = conn.execute(

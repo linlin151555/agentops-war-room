@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 from dataclasses import asdict
+from datetime import datetime
 from pathlib import Path
 from uuid import UUID
 
@@ -67,6 +68,43 @@ class InvestigationService:
         write_atomic(path, json_bytes(incident.model_dump(mode="json")))
         self.incidents[incident.incident_id] = incident
         return incident
+
+    def list_incidents(self) -> list[dict]:
+        """按创建时间倒序返回事件及其历史调查摘要。"""
+        grouped: dict[str, list[dict]] = {}
+
+        for job in self.jobs.values():
+            summary = {
+                "investigation_id": job["investigation_id"],
+                "status": job["status"],
+                "workflow": job["workflow"],
+                "updated_at": job["updated_at"],
+            }
+
+            grouped.setdefault(job["incident_id"], []).append(summary)
+
+        incidents = sorted(
+            self.incidents.values(),
+            key=lambda incident: incident.created_at,
+            reverse=True,
+        )
+
+        items = []
+
+        for incident in incidents:
+            investigations = grouped.get(incident.incident_id, [])
+
+            investigations.sort(
+                key=lambda job: datetime.fromisoformat(job["updated_at"]),
+                reverse=True,
+            )
+
+            items.append({
+                **incident.model_dump(mode="json"),
+                "investigations": investigations,
+            })
+
+        return items
 
     def _save_job(self, job: dict) -> None:
         job_id = job["investigation_id"]

@@ -3,6 +3,7 @@
 import asyncio
 import json
 from contextlib import contextmanager
+from pathlib import Path
 from threading import Lock
 from time import perf_counter
 from uuid import uuid4
@@ -20,6 +21,25 @@ def append_event(store: EvidenceStore, event: dict) -> None:
     line = json.dumps(event, ensure_ascii=False) + "\n"
     with _write_lock, (store.folder / "events.jsonl").open("a", encoding="utf-8") as file:
         file.write(line)
+
+
+def read_events(folder: Path) -> list[dict]:
+    """按归档顺序读取已经完整写入的调查事件。"""
+    path = folder / "events.jsonl"
+
+    if not path.exists():
+        return []
+
+    events = []
+
+    with path.open("rb") as file:
+        for line in file:
+            if not line.endswith(b"\n"):
+                break
+
+            events.append(json.loads(line))
+
+    return events
 
 
 class InvestigationTrace:

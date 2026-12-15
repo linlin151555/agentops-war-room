@@ -2,6 +2,7 @@
 
 import os
 import secrets
+import asyncio
 import json
 from contextlib import asynccontextmanager
 from typing import Literal
@@ -13,14 +14,20 @@ from pydantic import Field
 
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver
 
-from agent.schemas import Incident, IncidentCreate, StrictModel
+from agent.schemas import Incident, IncidentCreate, StrictModel, IncidentListResponse
 from agent.investigation.service import InvestigationConflict, InvestigationService
 from agent.investigation.workflow import WorkflowConfigurationError
+from agent.investigation.trajectory import read_events
 from agent.recovery.actions import TARGET_ENVIRONMENT
 from agent.recovery.graph import build_recovery_graph
 from agent.recovery.service import RecoveryConflict, RecoveryService
 from agent.recovery.store import RecoveryStore
 from agent.recovery.execution import PrimaryLab
+from agent.knowledge.embeddings import EmbeddingError
+from agent.knowledge.index import KnowledgeIndexError
+from agent.knowledge.rag import ask_runbooks
+from agent.knowledge.schemas import KnowledgeAnswer, KnowledgeRequest, SearchResult
+from agent.knowledge.search import search_runbooks
 
 
 class InvestigationStart(StrictModel):
@@ -138,6 +145,11 @@ async def create_incident(data: IncidentCreate, request: Request):
     return service_for(request).create_incident(data)
 
 
+@app.get("/incidents", response_model=IncidentListResponse)
+async def list_incidents(request: Request):
+    return {"items": service_for(request).list_incidents()}
+
+
 @app.get("/incidents/{incident_id}", response_model=Incident)
 async def get_incident(incident_id: str, request: Request):
     incident = service_for(request).incidents.get(incident_id)
@@ -163,6 +175,17 @@ async def start_investigation(
 @app.get("/investigations/{job_id}")
 async def get_investigation(job_id: str, request: Request):
     return find_job(service_for(request), job_id)
+
+
+@app.get("/investigations/{job_id}/events")
+async def get_events(job_id: str, request: Request) -> list[dict]:
+    """获取指定调查的完整执行轨迹。"""
+    service = service_for(request)
+    find_job(service, job_id)
+
+    folder = service.folder_for(job_id)
+
+    return read_events(folder)
 
 
 @app.get("/investigations/{job_id}/evidence")
@@ -199,6 +222,28 @@ async def get_report(
 async def recovery_status(request: Request, actor: str = Depends(recovery_actor)):
     recovery_for(request)
     return {"mode": TARGET_ENVIRONMENT}
+
+
+@app.get("/incidents/{incident_id}/remediations")
+async def list_remediations(
+    incident_id: str,
+    request: Request,
+    actor: str = Depends(recovery_actor),
+) -> dict[str, list[dict]]:
+    """查询指定事件的历史恢复任务。"""
+
+    recovery = recovery_for(request)
+    investigations = service_for(request)
+
+    if incident_id not in investigations.incidents:
+        raise HTTPException(
+            status_code=404,
+            detail="INCIDENT_NOT_FOUND",
+        )
+
+    items = await recovery.list_by_incident(incident_id)
+
+    return {"items": items}
 
 
 @app.post("/incidents/{incident_id}/remediations", status_code=202,)
@@ -271,4 +316,51 @@ async def approve_remediation(
         raise HTTPException(
             status_code=409,
             detail=str(exc),
+        ) from exc
+
+
+@app.post("/knowledge/search", response_model=SearchResult)
+async def search_knowledge(data: KnowledgeRequest):
+    """只读检索运维手册，不调用聊天模型。"""
+
+    try:
+        return await asyncio.to_thread(
+            search_runbooks,
+            data.query,
+            data.top_k,
+        )
+
+    except KnowledgeIndexError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="KNOWLEDGE_INDEX_UNAVAILABLE",
+        ) from exc
+
+    except EmbeddingError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="EMBEDDING_UNAVAILABLE",
+        ) from exc
+
+
+@app.post("/knowledge/ask", response_model=KnowledgeAnswer)
+async def ask_knowledge(data: KnowledgeRequest):
+    """使用运维手册生成带引用的知识回答。"""
+
+    try:
+        return await ask_runbooks(
+            query=data.query,
+            top_k=data.top_k,
+        )
+
+    except KnowledgeIndexError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="KNOWLEDGE_INDEX_UNAVAILABLE",
+        ) from exc
+
+    except EmbeddingError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="EMBEDDING_UNAVAILABLE",
         ) from exc

@@ -29,6 +29,39 @@ Set-Location 'E:\Agent_demo\agentops-war-room'
 
 这些测试没有访问目标实验栈。真实订单和 Payment 日志的检查见[第 6 周验收步骤](../scripts/README.md#第-6-周恢复验收)。
 
+## 第 7 周控制台与知识库回归
+
+### 后端接口与知识链路
+
+在项目根目录执行以下命令，只运行第 7 周新增的两个测试模块。全量 `unittest discover` 已包含这两组。
+
+```powershell
+.\venv\Scripts\python.exe -m unittest -v agent.tests.test_console_api agent.tests.test_knowledge
+```
+
+这 12 个用例使用临时文件、临时 SQLite、进程内 FastAPI、固定向量和模拟聊天响应。无需启动 API、Docker、Ollama 或配置 GLM。模拟无效引用和超时时会出现警告，最终以 `unittest` 汇总为准。
+
+| 场景 | 检查点 |
+| --- | --- |
+| [事件与调查](test_console_api.py) | 空列表、重载后按事件分组和按时间排序、跨调查证据与轨迹隔离、未知调查返回 404。 |
+| 轨迹并发读取 | 将最后一行截断在中文 UTF-8 字符中间，只读取先前完整行。补齐后再次请求，应看到完整记录。 |
+| 恢复历史 | 缺少令牌返回 401，未知事件返回 404，历史包含已完成任务且不会混入其他事件的任务。审批并发与冲突由[第 6 周回归](#第-6-周恢复回归)覆盖。 |
+| [索引与检索](test_knowledge.py) | 检测索引缺失、损坏、手册变化和模型摘要变化。重建失败保留旧文件。检查相似度排序、阈值、去重、Top-K 与向量维度。 |
+| 问答与评测 | 纯检索和无命中跳过聊天模型。有效引用正常返回，空回答表示依据不足。伪造或重复引用、格式错误和超时保留原文并降级。检查 422、503 和拒答统计。 |
+
+### 浏览器交互
+
+[week07.cjs](../../console/tests/week07.cjs) 独立于 Python 测试。需要已安装前端依赖、本机 Chrome 和 Playwright。脚本优先查找本地 Playwright，也可复用本机 Codex 自带版本。若提示找不到模块，见[依赖说明](../../evaluation/week07/README.md#浏览器回归)。
+
+```powershell
+npm.cmd --prefix .\console run build
+if ($LASTEXITCODE -eq 0) { node .\console\tests\week07.cjs }
+```
+
+四组检查分别覆盖列表失败后重试与空状态、切换调查与终态停止轮询、中文引用展开、审批连点只发送一次及 409 后回查。脚本还检查令牌未写入浏览器本地和会话存储。看到四行 `OK` 即通过。
+
+脚本加载本地 `console/dist` 并拦截网络请求，无需启动 Vite 或 FastAPI，也不会执行真实审批。真实检索、GLM 问答和引用支持度检查见[第 7 周评测](../scripts/README.md#第-7-周知识建库与评测)。
+
 ## 各文件验证什么
 
 | 文件 | 验证内容 |
@@ -41,6 +74,8 @@ Set-Location 'E:\Agent_demo\agentops-war-room'
 | [test_service_api.py](test_service_api.py) | 通过进程内 HTTP 验证请求去重、并发冲突、非法工作流组合、降级报告和重启恢复。覆盖多 Agent 合流前超时或关停时保留计数、已有证据和轨迹终态。 |
 | [test_mcp.py](test_mcp.py) | 检查四工具白名单、参数边界、连接关闭、证据归属和固定时间窗。验证真实子进程使用自定义归档目录，以及连接池日志保留诊断字段。 |
 | [test_scripts.py](test_scripts.py) | 验证 CLI 工作流切换、故障验收模式的优先级与三个场景的调度、同窗口比较记录、Token 汇总和比较超时时保留进度。 |
+| [test_console_api.py](test_console_api.py) | 控制台历史数据、轨迹读取与恢复鉴权。 |
+| [test_knowledge.py](test_knowledge.py) | 索引失效、检索、问答降级、引用及评测统计。 |
 
 `fixtures.py` 保存测试共用的固定时间窗、遥测样本和报告草稿。超时与关停用例让一个专家已保存指标，另一个专家仍在等待时触发取消。真实 Uvicorn 关机时的进程清理由手工验收，真实监控栈及第 5 周同窗口对照用 [联调脚本](../scripts/README.md) 验证。
 

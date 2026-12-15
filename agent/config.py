@@ -28,3 +28,22 @@ MODEL_BASE_URL = os.getenv(
 ).strip()
 MODEL_TIMEOUT_SECONDS = float(os.getenv('AGENT_MODEL_TIMEOUT_SECONDS', '60'))
 MODEL_MAX_RETRIES = int(os.getenv('AGENT_MODEL_MAX_RETRIES', '0'))
+
+# Knowledge embedding
+EMBEDDING_BASE_URL = os.getenv(
+    "EMBEDDING_BASE_URL",
+    "http://127.0.0.1:11434",
+).strip().rstrip("/")
+
+EMBEDDING_MODEL = os.getenv(
+    "EMBEDDING_MODEL",
+    "bge-m3:latest",
+).strip()
+
+EMBEDDING_TIMEOUT_SECONDS = float(
+    os.getenv("EMBEDDING_TIMEOUT_SECONDS", "120")
+)
+
+KNOWLEDGE_MIN_SCORE = float(
+    os.getenv("KNOWLEDGE_MIN_SCORE", "0.50")
+)

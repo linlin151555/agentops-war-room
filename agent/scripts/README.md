@@ -9,6 +9,8 @@
 | [diagnose.py](diagnose.py) | 从共用入口运行 `single` 或 `multi`，保存报告和轨迹。CLI 的传输默认值为 `mcp`。 | 是 |
 | [fault_acceptance.py](fault_acceptance.py) | 一条命令准备基线、运行故障并恢复，再用 `single` 或 `multi` 做 MCP 调查。也可只记录固定窗口。 | 默认需要，`--prepare-only` 时无需 |
 | [compare_workflows.py](compare_workflows.py) | 用同一事件和 MCP 依次运行两种工作流，汇总耗时、用量、引用和缺口。 | 是 |
+| [index_runbooks.py](index_runbooks.py) | 读取手册，调用 Embedding 服务构建向量索引。 | 否 |
+| [evaluate_week07.py](evaluate_week07.py) | 使用固定题集评测 Top-3 检索，按需增加回答与引用检查。 | 仅 `--ask` 且检索有命中时 |
 
 ## 1. 准备同一段查询窗口
 
@@ -111,7 +113,7 @@ docker @verifyArgs build migrate
 docker @verifyArgs up -d --no-build --wait --wait-timeout 120 order
 ```
 
-在两个窗口分别设置以下变量。第一个窗口启动 API。未设置 `WAR_ROOM_MODE` 时只提供调查服务。更新代码后请先重启旧 API。`prepare` 在注入故障前会带 Token 请求 `GET /recovery/status`，确认 API 以 `lab-primary` 启动，再检查验证容器。若返回 503，请检查 API 窗口的模式和身份配置。若返回 404，请核对 API 版本和端口。
+在两个窗口分别设置以下变量。第一个窗口启动 API。未设置 `WAR_ROOM_MODE` 时恢复功能关闭，调查与知识接口仍可用。更新代码后请先重启旧 API。`prepare` 在注入故障前会带 Token 请求 `GET /recovery/status`，确认 API 以 `lab-primary` 启动，再检查验证容器。若返回 503，请检查 API 窗口的模式和身份配置。若返回 404，请核对 API 版本和端口。
 
 ```powershell
 $env:WAR_ROOM_MODE = "lab-primary"
@@ -194,3 +196,60 @@ Write-Output $digest
 成功时，批准应打印 `completed Payment 恢复写入次数 1`，拒绝应打印 `rejected Payment 恢复写入次数 0`。
 
 脚本会重提相同决定核对幂等性。批准要求复核通过、配置回到健康基线、Payment 日志中成功恢复一次。拒绝要求保持延迟、没有执行记录、成功恢复零次。结果和失败现场分开保存在 `artifacts/evaluation/week06/`。脚本不会清理或重置栈。若实验结束后仍有故障，先用 `python -m app.scripts.lab status` 核对，确认没有其他开关需要保留且无待执行任务时才可手工运行 `python -m app.scripts.lab recover`，该命令会重置三个开关。
+
+## 第 7 周知识建库与评测
+
+下列命令均在项目根目录的 PowerShell 中执行。脚本直接调用 Python 知识模块，不依赖 FastAPI、Vite 或交易实验栈。只想跑离线测试时见[测试 README](../tests/README.md#第-7-周控制台与知识库回归)。
+
+### 1. 准备向量模型并建库
+
+启动本地 Ollama，确认模型已安装。以下命令使用[默认配置](../config.py)。如果 `ollama list` 中没有该模型，先执行 `ollama pull bge-m3:latest`。
+
+```powershell
+$env:PYTHONUTF8 = '1'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+ollama list
+.\venv\Scripts\python.exe -m agent.scripts.index_runbooks
+```
+
+[建库脚本](index_runbooks.py) 读取 [knowledge/runbooks](../../knowledge/runbooks/) 下的 Markdown 文件。每份手册包含一级标题、版本、来源和二级小节。成功时打印文档数、知识块数、向量维度、模型摘要和索引路径 `artifacts/knowledge/index.json`。
+
+API 与脚本应使用一致的 `.env.agent` 和环境变量。默认 `EMBEDDING_BASE_URL=http://127.0.0.1:11434`，`EMBEDDING_MODEL=bge-m3:latest`，`EMBEDDING_TIMEOUT_SECONDS=120`，`KNOWLEDGE_MIN_SCORE=0.50`。
+
+- 手册、切分版本、向量模型或模型摘要变化时重新建库。只改检索阈值无需重建。修改配置后重启已运行的 API。
+- 接口返回 503 时，`KNOWLEDGE_INDEX_UNAVAILABLE` 优先检查索引文件、模型版本和手册变化，`EMBEDDING_UNAVAILABLE` 优先检查 Ollama 地址、模型和超时。
+
+### 2. 按需选择评测模式
+
+[评测脚本](evaluate_week07.py) 使用独立的 [questions.json](../../evaluation/week07/questions.json)。六份手册各有一道直接问法和一道改写问法，另有三道库外题。评测题不参与建库。
+
+```powershell
+# 只评测检索，调用向量模型
+.\venv\Scripts\python.exe -m agent.scripts.evaluate_week07
+
+# 可选。检索有命中时向配置的聊天模型发送问题和手册片段，可能产生费用
+.\venv\Scripts\python.exe -m agent.scripts.evaluate_week07 --ask
+```
+
+默认模式调用 [search_runbooks](../knowledge/search.py)，分别统计预期文档和小节出现在前三条中的次数，以及库外零命中数。`--ask` 调用 [ask_runbooks](../knowledge/rag.py)，需要配置 `AGENT_API_KEY`，另统计库内回答数、库外正确拒答数与降级次数。库外题返回 `no_hits` 或 `insufficient_knowledge` 才算正确拒答，`fallback` 单独统计。`CHECK` 表示该题需复核。
+
+### 3. 查看 GLM 回答和来源
+
+每次跑完会打印报告路径。检索报告为 `artifacts/evaluation/week07/search-<时间戳>.json`，问答报告为同目录的 `ask-<时间戳>.json`。运行过 `--ask` 后，可这样查看最新一份问答报告。
+
+```powershell
+$file = Get-ChildItem .\artifacts\evaluation\week07\ask-*.json |
+    Sort-Object LastWriteTime -Descending | Select-Object -First 1
+$report = Get-Content -LiteralPath $file.FullName -Encoding UTF8 -Raw | ConvertFrom-Json
+$report.summary
+foreach ($case in $report.cases) {
+    Write-Host ("[{0}] {1}" -f $case.status, $case.query) -ForegroundColor Cyan
+    foreach ($answer in $case.answers) {
+        Write-Host $answer.text
+        Write-Host ($answer.chunk_ids -join ', ') -ForegroundColor DarkGray
+    }
+    if (!$case.answers) { Write-Host $case.message }
+}
+```
+
+`cases[].answers[].text` 保存解析和校验后的回答正文。脚本未保存原始 GLM 响应对象或 Token 用量。按每条建议的 `chunk_ids` 找到同题 `hits[].chunk.chunk_id`，对照 `chunk.text` 核实结论。`ids_valid` 只检查编号归属，`supported_by_source` 初始为 `null`。人工复核后可在报告副本中填入 `true` 或 `false`。更多说明见[评测记录](../../evaluation/week07/README.md)。
