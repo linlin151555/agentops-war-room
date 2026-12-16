@@ -5,7 +5,8 @@ import json
 import re
 import sys
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from datetime import timedelta
 from pathlib import Path
 
@@ -17,6 +18,16 @@ from agent.storage import EvidenceStore
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+_backend = ContextVar("mcp_backend", default=None)
+
+
+@contextmanager
+def use_backend(factory):
+    token = _backend.set(factory)
+    try:
+        yield
+    finally:
+        _backend.reset(token)
 
 
 @asynccontextmanager
@@ -25,6 +36,16 @@ async def open_mcp_client(
     store: EvidenceStore,
 ) -> AsyncIterator[Client]:
     """为一次调查打开 MCP 连接。"""
+    factory = _backend.get()
+    if factory is not None:
+        from agent.mcp_server import build_server
+
+        server = build_server(store, incident.start, incident.end,
+                              client_factory=lambda: factory(store))
+        async with Client(server, read_timeout_seconds=20) as client:
+            yield client
+        return
+
     params = StdioServerParameters(
         command=sys.executable,
         args=["-m", "agent.mcp_server"],

@@ -54,9 +54,13 @@ def build_server(
     store: EvidenceStore,
     start: str | datetime,
     end: str | datetime,
+    *,
+    client_factory=None,
 ) -> MCPServer:
     """为一次调查创建一个 MCP Server。"""
     start, end = window("order", start, end)
+    if client_factory is None:
+        client_factory = EvidenceClient
     server = MCPServer("agentops-observability")
     archive_lock = Lock()
 
@@ -95,7 +99,7 @@ def build_server(
         metric: MetricName = "up",
     ) -> Evidence:
         """查询本次调查时间窗内的指标。"""
-        with EvidenceClient() as client:
+        with client_factory() as client:
             payload = client.query_metrics(service_name, start, end, metric)
 
         observations = summarize_metrics(payload)
@@ -120,7 +124,7 @@ def build_server(
         """查询本次调查窗口内的业务日志。"""
         validate_log_query(event, limit)
 
-        with EvidenceClient() as client:
+        with client_factory() as client:
             payload = client.query_logs(
                 service_name, start, end,
                 request_id=request_id,
@@ -165,7 +169,7 @@ def build_server(
     @server.tool(structured_output=True)
     def search_traces(service_name: ServiceName) -> Evidence:
         """搜索本次调查窗口内的 Trace，返回候选编号。"""
-        with EvidenceClient() as client:
+        with client_factory() as client:
             payload = client.search_traces(service_name, start, end)
 
         traces = []
@@ -205,7 +209,7 @@ def build_server(
         if service is None:
             raise ValueError("这个 Trace ID 未在本次调查中发现")
 
-        with EvidenceClient() as client:
+        with client_factory() as client:
             payload = client.get_trace(trace_id)
 
         spans = []

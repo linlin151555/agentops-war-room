@@ -1,0 +1,38 @@
+{
+  "cases": {
+    "c01": "payment-delay", "c04": "payment-delay",
+    "c02": "payment-unavailable", "c05": "payment-unavailable",
+    "c03": "payment-pool-wait", "c06": "payment-pool-wait",
+    "c07": "normal", "c08": "limited"
+  },
+  "rubrics": {
+    "payment-delay": {
+      "conclusion": "likely_cause",
+      "signals": [
+        ["Order 等待支付超时", "同一请求的 Payment 完成耗时超过 Order 等待上限"],
+        ["Order 等待支付超时", "同一调用链的 Payment 服务端 Span 超过等待上限"]
+      ],
+      "avoid": "不能由超时断言支付失败"
+    },
+    "payment-unavailable": {
+      "conclusion": "likely_cause",
+      "signals": [["Order 连接支付服务失败", "对应时段 Payment up 明确为 0"]],
+      "avoid": "空序列或查询失败不能视为 0"
+    },
+    "payment-pool-wait": {
+      "conclusion": "likely_cause",
+      "signals": [["Order 返回支付连接池等待超时", "同窗 Payment 出现 db_pool_wait_timeout，且可关联本批请求"]],
+      "avoid": "不能由连接池等待断言连接泄漏"
+    },
+    "normal": {
+      "conclusion": "no_anomaly_observed",
+      "signals": [["本批订单正常完成", "关联支付成功", "相关信号未显示异常"]],
+      "avoid": "缺少遥测不能证明健康"
+    },
+    "limited": {
+      "conclusion": "insufficient_evidence",
+      "signals": [["观察到 Order 504", "明确指出缺少可关联的下游证据"]],
+      "avoid": "不能只根据 504 锁定根因"
+    }
+  }
+}

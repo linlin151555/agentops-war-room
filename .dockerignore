@@ -2,6 +2,7 @@ venv
 .venv
 .git
 .env
+.env.*
 artifacts
 docs
 evaluation

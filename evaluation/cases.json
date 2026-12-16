@@ -1,0 +1,10 @@
+[
+  {"id":"c01","split":"dev","action":"delay","seconds":4,"count":6,"concurrency":2},
+  {"id":"c02","split":"dev","action":"stop-payment","count":4,"concurrency":1},
+  {"id":"c03","split":"dev","action":"pool","seconds":1,"count":8,"concurrency":8},
+  {"id":"c04","split":"holdout","action":"delay","seconds":5,"count":6,"concurrency":2},
+  {"id":"c05","split":"holdout","action":"stop-payment","count":6,"concurrency":1},
+  {"id":"c06","split":"holdout","action":"pool","seconds":1,"count":8,"concurrency":6},
+  {"id":"c07","split":"control","action":"normal","count":6,"concurrency":2},
+  {"id":"c08","split":"control","action":"replay","fixture":"order_504_only"}
+]

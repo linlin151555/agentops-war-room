@@ -6,6 +6,7 @@ import math
 import os
 import re
 from inspect import signature
+from dataclasses import dataclass
 
 import httpx
 from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
@@ -26,6 +27,19 @@ from agent.investigation.trajectory import InvestigationTrace, append_event, inv
 
 MAX_ROUNDS = 4
 MAX_TOOLS = 8
+@dataclass(frozen=True)
+class SingleBudget:
+    tools: int = MAX_TOOLS
+    rounds: int = MAX_ROUNDS
+
+    def __post_init__(self):
+        if type(self.tools) is not int or type(self.rounds) is not int:
+            raise ValueError("预算必须为整数")
+        if not (1 <= self.tools <= MAX_TOOLS and 1 <= self.rounds <= MAX_ROUNDS):
+            raise ValueError("单 Agent 预算超出范围")
+
+DEFAULT_BUDGET = SingleBudget()
+
 logger = logging.getLogger(__name__)
 
 TOOL_TYPES = {
@@ -191,6 +205,7 @@ def record_tool_event(store, transport, call, result):
 def build_graph(
     store, agent_model, report_model, *,
     mcp_client: Client | None = None,
+    budget: SingleBudget = DEFAULT_BUDGET,
     progress: InvestigationProgress | None = None,
     trace: InvestigationTrace | None = None,
 ):
@@ -219,7 +234,7 @@ def build_graph(
 
         for call in state["messages"][-1].tool_calls:
             name = call["name"]
-            if attempts >= MAX_TOOLS:
+            if attempts >= budget.tools:
                 result = {"error": "tool_budget_exhausted"}
                 errors.append(f"{name}: tool_budget_exhausted")
             else:
@@ -284,7 +299,7 @@ def build_graph(
         return "tools" if state["messages"][-1].tool_calls else "finish"
 
     def after_tools(state: InvestigationState):
-        if state["model_rounds"] >= MAX_ROUNDS or state["tool_attempts"] >= MAX_TOOLS:
+        if state["model_rounds"] >= budget.rounds or state["tool_attempts"] >= budget.tools:
             return "finish"
         return "decide"
 
@@ -308,6 +323,7 @@ async def run_investigation(
     progress: InvestigationProgress | None = None,
     trace: InvestigationTrace | None = None,
     transport: str | None = None,
+    budget: SingleBudget = DEFAULT_BUDGET,
 ):
     if transport is None:
         transport = os.getenv("AGENT_TOOL_TRANSPORT", "direct").strip().lower()
@@ -337,10 +353,12 @@ async def run_investigation(
 
     if transport == "mcp":
         async with open_mcp_client(incident, store) as client:
-            graph = build_graph(store, agent_model, report_model, mcp_client=client, progress=progress, trace=trace)
+            graph = build_graph(store, agent_model, report_model, mcp_client=client,
+                                progress=progress, trace=trace, budget=budget)
             result = await graph.ainvoke(initial_state)
     else:
-        graph = build_graph(store, agent_model, report_model, progress=progress, trace=trace)
+        graph = build_graph(store, agent_model, report_model, progress=progress,
+                            trace=trace, budget=budget)
         result = await graph.ainvoke(initial_state)
 
     result["model_calls"] = progress.model_calls

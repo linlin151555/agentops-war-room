@@ -3,7 +3,6 @@ import unittest
 from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
 
 import httpx
 from mcp import Client
@@ -20,13 +19,12 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         self.directory = Path(self.enterContext(TemporaryDirectory()))
         self.store = EvidenceStore(self.directory)
         self.incident = incident()
-        self.server = build_server(self.store, START, END)
 
     def install_backend(self, handler):
-        self.enterContext(patch(
-            "agent.mcp_server.EvidenceClient",
-            side_effect=lambda: EvidenceClient(transport=httpx.MockTransport(handler)),
-        ))
+        self.server = build_server(
+            self.store, START, END,
+            client_factory=lambda: EvidenceClient(transport=httpx.MockTransport(handler)),
+        )
 
     async def test_allowlist_and_invalid_arguments_stop_before_backend(self):
         requests = []
@@ -96,6 +94,7 @@ class MCPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(other.index_path.read_bytes()), {})
 
     async def test_closed_client_fails_instead_of_returning_empty(self):
+        self.install_backend(lambda _: self.fail("关闭的客户端不应访问后端"))
         async with Client(self.server) as client:
             await client.list_tools()
         with self.assertRaises(RuntimeError):

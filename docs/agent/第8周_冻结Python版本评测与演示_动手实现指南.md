@@ -41,9 +41,9 @@
 | 阶段 | 建议时间 | 主要产物 | 做到什么就停 |
 | --- | --- | --- | --- |
 | A | 4 小时 | `evaluation/week08/README.md` | 记录版本、启动方式、现有预算与回归结果。 |
-| B | 5 小时 | `evaluation/week08/cases.json`、`expected.json`、`agent/scripts/prepare_week08.py` | 能从一次实验产出干净的调查输入和独立验收记录。 |
-| C | 7 小时 | `agent/scripts/evaluate_week08.py`、`agent/tests/test_week08.py` | 规则、单 Agent、多 Agent 可以对照，失败仍有记录。 |
-| D | 6 小时 | `agent/scripts/score_week08.py`、`evaluation/week08/results.md` | 单独评分，汇总诊断、知识检索和恢复，解释至少一个失败。 |
+| B | 5 小时 | [B2 教程](B2_故障案例与窗口准备.md) · `evaluation/cases.json`、`evaluation/expected.json`、`evaluation/prepare.py` | 能从一次实验产出干净的调查输入和独立验收记录。 |
+| C | 7 小时 | [三方法对照](C_规则基线与等预算对照.md)、[固定证据回放](C4_固定证据回放与鲁棒性.md) | 完成调查调度、预算和回放的离线验证。 |
+| D | 6 小时 | `evaluation/score.py`、`evaluation/week08/results.md` | 单独评分，汇总诊断、知识检索和恢复，解释至少一个失败。 |
 | E | 5 小时 | 根目录 `README.md`、`.github/workflows/ci.yml`、演示提纲 | 在新环境照文档复现，完成一次计时演示。 |
 
 建议让准备、调查、评分三个进程分别读取不同文件。下图中只有中间一条路径进入调查。
@@ -109,7 +109,7 @@ npm.cmd --prefix .\console run dev
 
 ## 5. 阶段 B：准备六个故障配置和两个对照
 
-### 5.1 先复用一个已有故障窗口
+### 5.1 复用已有窗口的原理（旧版命令可选，B2 无需重复注入）
 
 仅在自己独占的本地主实验栈操作。确认没有待执行恢复任务，没有其他负载或需要保留的故障开关。[现有脚本](../../agent/scripts/fault_acceptance.py) 会先重置实验故障，再发真实实验订单。即使带 `--prepare-only`，仍会注入故障并尝试恢复，只跳过模型调查。
 
@@ -138,7 +138,7 @@ $sample | Select-Object case, window, observed_order_error_count, service_name, 
 | --- | --- | --- | --- |
 | Payment 响应延迟 | 4 秒，6 笔，并发 2 | 5 秒，6 笔，并发 2 | `PAYMENT_TIMEOUT` |
 | Payment 不可用 | 停止 Payment，4 笔，并发 1 | 停止 Payment，6 笔，并发 1 | `PAYMENT_UNAVAILABLE` |
-| Payment 连接池等待 | 持有 1 秒，8 笔，并发 8 | 持有 1 秒，10 笔，并发 10 | `PAYMENT_DB_POOL_TIMEOUT` |
+| Payment 连接池等待 | 持有 1 秒，8 笔，并发 8 | 持有 1 秒，8 笔，并发 6 | `PAYMENT_DB_POOL_TIMEOUT` |
 
 另加两个对照，单独统计：
 
@@ -154,11 +154,13 @@ $sample | Select-Object case, window, observed_order_error_count, service_name, 
 1. 用不含答案的编号标记本轮，例如 `c01`。记录主栈配置、基线订单和时间。基线失败就停止。
 2. 在 `try` 中注入、发负载、等待遥测采集并固定 UTC 窗口。在 `finally` 中恢复本次实验。单独保存注入和清理异常，恢复失败立即停止后续实验。
 3. 检查实测错误次数和恢复订单。没出现目标故障的样本标记为“未复现”，保留记录，不能算作 Agent 诊断错误。查询不到已过期的旧窗口时重新准备。
-4. 在 `artifacts/evaluation/week08/<批次>/<编号>/` 分开写入 `incident.json` 和 `operator.json`。前者只含四个调查字段，后者保存实验参数、请求编号、原始负载路径与清理结果。评分器最后读取 `expected.json`。
+4. 在 `artifacts/evaluation/<批次>/<编号>/` 分开写入 `incident.json` 和 `operator.json`。前者只含四个调查字段，后者保存实验参数、请求编号、原始负载路径与清理结果。评分器最后读取 `expected.json`。
 
 **完成判据**：任选一个开发案例，能从实测订单追到遥测，复核恢复后的交易，并确认模型与 MCP 只能看到允许的输入。
 
 ## 6. 阶段 C：让三种方法调查同一个窗口
+
+> 阶段 C 只开发和验证接口。下文真实故障准备、真实模型调查、合成回放对照及各项正式评测统一留到阶段 D 开发结束后安排。不要提前生成会过期的窗口。阶段 D 先用临时样本开发评分器。
 
 ### 6.1 先跑已有的两种工作流
 
@@ -206,6 +208,8 @@ $end = ([DateTimeOffset]$sample.window.end).ToUniversalTime().ToString('o')
 
 ## 7. 阶段 D：评分、复盘失败与验证恢复
 
+先按 [独立评分与效果分析教程](D_独立评分与效果分析.md) 开发并通过 [离线测试](../../evaluation/test_score.py)。完成后再统一安排正式评测。历史报告仅在副本或单独标注文件中复核。
+
 ### 7.1 把报告完成和根因正确分开
 
 等本批调查结果保存后，评分脚本才读取操作记录与答案。先隐藏方法名，人工阅读报告和证据，再按运行 ID 合并评分。当前报告的 `conclusion` 只区分可能根因、证据不足和未观测到异常。具体故障家族需要结合 `summary` 和 `hypotheses` 判定，不能只搜索关键词。
@@ -239,7 +243,7 @@ $ask.cases[0] | ConvertTo-Json -Depth 10
 
 逐条把 `answers[].chunk_ids` 映射到同题 `hits[].chunk.chunk_id`。例如原文只要求检查日志，回答却直接断言数据库连接池耗尽，这条引用就不支持结论。在报告副本填写 `supported_by_source`，未审保留 `null`。统计时分别列出文档命中、小节命中、有效拒答、模型降级和人工支持度。
 
-新增少量未用来调参的问题，包含中文口语改写、容易混淆的相邻故障和库外题。放在 `evaluation/week08/`，不要加入手册目录。现有评测脚本固定读取第 7 周题集，若要自动跑新题，给它增加可选题集路径和独立输出目录，并保留旧命令默认行为。答案、文档 ID 和预期小节只供评分，模型只接收问题和检索片段。
+新增少量未用来调参的问题，包含中文口语改写、容易混淆的相邻故障和库外题。放在 `evaluation/questions.json`，不要加入手册目录。现有评测脚本固定读取第 7 周题集，若要自动跑新题，给它增加可选题集路径和独立输出目录，并保留旧命令默认行为。答案、文档 ID 和预期小节只供评分，模型只接收问题和检索片段。
 
 ### 7.3 恢复效果单独验收
 

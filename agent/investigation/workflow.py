@@ -3,7 +3,7 @@
 import asyncio
 import os
 
-from agent.investigation.graph import MAX_ROUNDS, MAX_TOOLS, run_investigation as run_single
+from agent.investigation.graph import DEFAULT_BUDGET, SingleBudget, run_investigation as run_single
 from agent.investigation.model import build_model
 from agent.investigation.multi_evidence import MAX_TOOL_ATTEMPTS
 from agent.investigation.multi_graph import run_multi_investigation
@@ -39,7 +39,8 @@ def resolve_workflow(
     return workflow, value
 
 
-def complete_investigation(store: EvidenceStore, state: dict, workflow: str):
+def complete_investigation(store: EvidenceStore, state: dict, workflow: str, *,
+                           budget: SingleBudget = DEFAULT_BUDGET):
     report = save_report(
         store, state,
         extra_missing=state.get("missing_evidence", ()),
@@ -52,10 +53,10 @@ def complete_investigation(store: EvidenceStore, state: dict, workflow: str):
     if state["tool_errors"] and not state["evidence"]:
         return "failed", "tools_unavailable"
 
-    tool_limit = MAX_TOOL_ATTEMPTS if workflow == "multi" else MAX_TOOLS
+    tool_limit = MAX_TOOL_ATTEMPTS if workflow == "multi" else budget.tools
     if state["tool_attempts"] >= tool_limit:
         return "completed", "max_tool_calls"
-    if workflow == "single" and state["model_rounds"] >= MAX_ROUNDS:
+    if workflow == "single" and state["model_rounds"] >= budget.rounds:
         return "completed", "max_rounds"
     if state["tool_errors"]:
         return "completed", "partial_tool_failure"
@@ -67,6 +68,7 @@ async def run_investigation(
     *,
     store: EvidenceStore | None = None,
     persist_report: bool = True,
+    budget: SingleBudget = DEFAULT_BUDGET,
     trace: InvestigationTrace | None = None,
 ):
     if trace is None:
@@ -86,11 +88,11 @@ async def run_investigation(
             )
         else:
             _, state = await run_single(
-                incident, store=store, transport=trace.transport, trace=trace,
+                incident, store=store, transport=trace.transport, trace=trace, budget=budget,
             )
 
         if persist_report:
-            status, reason = complete_investigation(store, state, trace.workflow)
+            status, reason = complete_investigation(store, state, trace.workflow, budget=budget)
             trace.finish(status, reason)
         return store, state
     except asyncio.CancelledError:

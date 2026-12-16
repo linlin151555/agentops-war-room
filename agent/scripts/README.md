@@ -104,7 +104,27 @@ $sample = Get-Content -Raw -Encoding UTF8 'artifacts/evaluation/week04/window_�
 
 [recovery_acceptance.py](recovery_acceptance.py) 仅用于独占的本地实验栈，会创建真实实验订单、注入 5 秒 Payment 延迟，并在批准后触发恢复。准备和审批分两次运行，脚本不会自动批准。拒绝或中途退出可能保留故障，请先检查当前配置。不要同时运行其他故障实验，日志按实验时间窗统计，无法区分其他人同期的恢复操作。
 
-确保已配置模型、`artifacts/recovery/verify.env` 和本地 `artifacts/recovery/api-token.local`。主栈的 Order 等待时间应为 3 秒。先启动两个项目并确认服务健康。
+首次使用时先配置模型。下面的命令从项目根目录运行，仅为全新验证环境生成本机凭据，使用独占创建，遇到已有文件即停止。若已有验证数据库卷，先找回与该卷匹配的原配置，不要重新生成数据库密码。不要展示或提交这两个文件。
+
+```powershell
+@'
+from pathlib import Path
+from secrets import token_hex
+
+root = Path("artifacts/recovery")
+root.mkdir(parents=True, exist_ok=True)
+env, token = root / "verify.env", root / "api-token.local"
+if env.exists() or token.exists():
+    raise SystemExit("Existing recovery configuration. No files written.")
+with env.open("x", encoding="ascii") as f:
+    print("VERIFY_DB_PASSWORD=" + token_hex(24), file=f)
+    print("VERIFY_LAB_TOKEN=" + token_hex(32), file=f)
+with token.open("x", encoding="ascii") as f:
+    print(token_hex(32), file=f)
+'@ | .\venv\Scripts\python.exe -
+```
+
+已有完整配置时跳过生成步骤。主栈的 Order 等待时间应为 3 秒。先启动两个项目并确认服务健康。
 
 ```powershell
 docker compose up -d --build

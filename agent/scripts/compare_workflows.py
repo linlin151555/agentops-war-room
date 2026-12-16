@@ -41,17 +41,20 @@ def token_totals(events: list[dict], model_calls: int) -> dict:
     return totals
 
 
-async def measure(incident: IncidentCreate, workflow: str) -> dict:
+async def measure(incident: IncidentCreate, workflow: str, *, execute=None) -> dict:
     store = EvidenceStore()
     trace = InvestigationTrace(store, workflow, "mcp")
     started = perf_counter()
     error_class = None
     try:
         with move_on_after(DEADLINE_SECONDS) as scope:
-            _, state = await run_investigation(incident, persist_report=False, trace=trace)
+            if execute is None:
+                _, state = await run_investigation(incident, persist_report=False, trace=trace)
+            else:
+                status, reason = await execute(incident, trace)
         if scope.cancel_called:
             status, reason = "timed_out", "deadline_exceeded"
-        else:
+        elif execute is None:
             status, reason = complete_investigation(store, state, workflow)
     except asyncio.CancelledError:
         trace.finish("failed", "cancelled")
@@ -90,6 +93,7 @@ async def measure(incident: IncidentCreate, workflow: str) -> dict:
         "reference_count": len(references),
         "verified_reference_count": len(references & report.get("evidence_links", {}).keys()),
         "archived_evidence_count": len(archive),
+        "evidence_ids": sorted(archive),
         "tool_attempts": trace.progress.tool_attempts,
         "tool_failures": [
             {

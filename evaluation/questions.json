@@ -1,0 +1,13 @@
+[
+  {"doc":"order-payment-timeout","section":"区分支付超时和支付服务不可用",
+   "direct":"PAYMENT_UNAVAILABLE 和 PAYMENT_TIMEOUT 分别先查什么？",
+   "rewrite":"订单那边连不上支付和等支付等过头了，排查方向有啥区别？"},
+  {"doc":"database-contention","section":"检查数据库连接占用",
+   "direct":"怎么结合 db.pool_hold 和超时日志核实数据库连接占用？",
+   "rewrite":"想知道是不是有人一直占着连接，要对照哪段链路和哪些请求数据？"},
+  {"doc":"recovery-post-check","section":"复核异常时的处理原则",
+   "direct":"恢复已提交但 post_check 异常时应该怎样处理？",
+   "rewrite":"刚做完恢复，订单还是慢，能再点一次吗？该保存哪些记录？"},
+  {"outside":"如何为 Kafka 的主题增加分区？"},
+  {"outside":"怎么用 Git 撤销最近一次本地提交？"}
+]

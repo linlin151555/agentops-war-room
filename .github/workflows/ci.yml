@@ -1,0 +1,37 @@
+name: Offline checks
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      PYTHONUTF8: "1"
+      WAR_ROOM_MODE: disabled
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11.9"
+      - name: Install Python dependencies
+        run: python -m pip install -r requirements-agent.txt -c evaluation/week08/python-freeze.txt
+      - run: python -m pip check
+      - run: python -m unittest discover -s app/tests -t .
+      - run: python -m unittest discover -s agent/tests -t .
+      - run: python -m unittest discover -s evaluation -t .
+
+  console:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.20.0"
+      - run: npm.cmd --prefix ./console ci
+      - run: npm.cmd --prefix ./console run lint
+      - run: npm.cmd --prefix ./console run build
