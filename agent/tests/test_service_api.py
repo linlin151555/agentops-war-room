@@ -225,11 +225,6 @@ class ServiceApiTests(unittest.IsolatedAsyncioTestCase):
                 metrics_saved = asyncio.Event()
                 logs_waiting = asyncio.Event()
                 model = Mock(ainvoke=AsyncMock())
-                model.bind_tools.return_value.ainvoke = AsyncMock(
-                    return_value=AIMessage(content="", tool_calls=[
-                        {"name": "query_metrics", "id": "metric", "args": {"metric": "up"}},
-                    ]),
-                )
 
                 @asynccontextmanager
                 async def open_session(event, store):
@@ -239,7 +234,7 @@ class ServiceApiTests(unittest.IsolatedAsyncioTestCase):
                     if name == "query_metrics":
                         record = tools.store.save(
                             source="prometheus", kind="metrics", service="order",
-                            start=START, end=END, query={"metric": "up"},
+                            start=START, end=END, query={"metric": arguments["metric"]},
                             payload=metric_payload("1"), summary="采样", observations={},
                             quality="observed",
                         )
@@ -271,9 +266,9 @@ class ServiceApiTests(unittest.IsolatedAsyncioTestCase):
                 status = (await self.client.get(url)).json()
                 self.assertEqual((status["status"], status["stop_reason"]), terminal)
                 self.assertEqual((status["workflow"], status["transport"]), ("multi", "mcp"))
-                self.assertEqual((status["model_calls"], status["tool_attempts"]), (1, 2))
+                self.assertEqual((status["model_calls"], status["tool_attempts"]), (0, 4))
                 self.assertFalse(status["report_available"])
-                self.assertEqual(len((await self.client.get(url + "/evidence")).json()), 1)
+                self.assertEqual(len((await self.client.get(url + "/evidence")).json()), 3)
                 self.assertEqual((await self.client.get(url + "/report")).status_code, 409)
                 model.ainvoke.assert_not_awaited()
 

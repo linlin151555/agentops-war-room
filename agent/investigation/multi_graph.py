@@ -10,7 +10,9 @@ from langgraph.graph import END, START, StateGraph
 
 from agent.investigation.budget import MAX_ROUNDS, MAX_TOOLS
 from agent.investigation.request_facts import request_facts
-from agent.investigation.experts import ExpertRun, InvestigationTools, choose_argument, run_expert
+from agent.investigation.experts import (
+    BASE_METRICS, ExpertRun, InvestigationTools, choose_arguments, run_expert,
+)
 from agent.investigation.multi_evidence import FOLLOWUP_TASK, aggregate_evidence, evidence_associations, plan_followup
 from agent.investigation.projection import model_evidence, model_json
 from agent.investigation.prompts import REPORT_SYSTEM_PROMPT
@@ -29,32 +31,50 @@ EXTRA_METRICS_TASK = "followup:extra_metrics"
 
 
 async def supplement_metrics(state, update, tools, model):
-    """只在两个专家合流后仍有缺口时，用剩余额度核查入口服务指标。"""
+    """优先处理关联补查，再用剩余额度核查缺口或连接池异常。"""
     remaining = MAX_TOOLS - update["tool_attempts"]
     if (model is None or tools.disconnected or remaining <= 0
             or update["model_rounds"] >= MAX_ROUNDS
             or EXTRA_METRICS_TASK in state["branch_results"]
-            or not {METRICS_TASK, LOGS_TRACES_TASK}.issubset(state["plan"])
-            or not update["missing_evidence"]):
+            or not {METRICS_TASK, LOGS_TRACES_TASK}.issubset(state["plan"])):
         return None
-    service = state["incident"].service_name
-    seen = {e.query.get("metric") for e in update["evidence"].values()
-            if e.kind == "metrics" and service in e.service_names}
-    metrics = [m for m in ("errors", "latency_p95", "requests", "up") if m not in seen]
-    if not metrics:
-        return None
-    plans = {"skip": [], **{m: [m] for m in metrics}}
-    if remaining > 1:
-        plans["overview"] = metrics[:remaining]
-    run = ExpertRun(EXTRA_METRICS_TASK, "metrics", remaining, tools)
-    choice = await choose_argument(
-        run, model, tool_name="select_metrics", argument="plan", values=list(plans),
-        role="按缺失证据选择一个指标补查方案。不能补足缺口时选 skip。仅选择方案，不直接执行查询。",
-        context={"service": service, "missing": update["missing_evidence"], "plans": plans},
+    evidence = update["evidence"].values()
+    pool_signal = any(
+        record.observations.get("event_counts", {}).get("payment_db_pool_timeout")
+        or record.observations.get("event_counts", {}).get("db_pool_wait_timeout")
+        or any(span.get("name") == "db.pool_hold" and span.get("error_type") == "TimeoutError"
+               for span in record.observations.get("spans", []))
+        for record in evidence
     )
-    for metric in plans[choice]:
-        await run.query("query_metrics", {"service_name": service, "metric": metric})
-    return run.receipt(skipped=not plans[choice])
+    if not update["missing_evidence"] and not pool_signal:
+        return None
+    incident = state["incident"]
+    targets = {
+        "requests": incident.service_name,
+        "pool_timeouts": "payment",
+        "pool_in_use": "payment" if pool_signal else incident.service_name,
+    }
+    for record in evidence:
+        metric = record.query.get("metric")
+        if record.kind == "metrics" and targets.get(metric) in record.service_names:
+            targets.pop(metric)
+    if not targets:
+        return None
+    run = ExpertRun(EXTRA_METRICS_TASK, "metrics", remaining, tools)
+    selected = await choose_arguments(
+        run, model, tool_name="select_metrics", argument="plan", values=list(targets),
+        fallback=None,
+        role="选择专项指标补查方案，每个请求选一项。requests 是请求速率，pool_timeouts 是连接池"
+             "等待超时累计次数，pool_in_use 是已借出连接数。无关时不发出请求。",
+        context={"symptom": incident.symptom, "targets": targets, "pool_signal": pool_signal,
+                 "missing": update["missing_evidence"]},
+    )
+    for metric in selected:
+        service = targets[metric]
+        record = await run.query("query_metrics", {"service_name": service, "metric": metric})
+        if record is None or record.quality == "empty":
+            run.unresolved.append(f"未取得 {service} 的 {metric} 采样")
+    return run.receipt(skipped=not selected)
 
 
 def supervisor(state: MultiInvestigationState):
@@ -63,7 +83,7 @@ def supervisor(state: MultiInvestigationState):
         METRICS_TASK: {
             "expert": "metrics",
             "question": "这段时间服务的指标有异常吗？",
-            "tool_budget": 1,
+            "tool_budget": len(BASE_METRICS),
             "reason": "用指标判断异常趋势和影响范围",
         },
         LOGS_TRACES_TASK: {

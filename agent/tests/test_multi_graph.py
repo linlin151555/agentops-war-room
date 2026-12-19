@@ -29,6 +29,7 @@ class MultiGraphTests(unittest.IsolatedAsyncioTestCase):
         self.requests = []
         self.log_rows = []
         self.payment_rows = []
+        self.details = {}
         self.detail = trace_payload()
         self.log_status = 200
         self.search_ids = []
@@ -36,7 +37,7 @@ class MultiGraphTests(unittest.IsolatedAsyncioTestCase):
         self.model = Mock(ainvoke=AsyncMock(side_effect=self.write_draft))
         self.model.bind_tools.return_value.ainvoke = AsyncMock(
             return_value=AIMessage(content="", tool_calls=[
-                {"name": "query_metrics", "id": "metric", "args": {"metric": "up"}},
+                {"name": "select_metrics", "id": "metric", "args": {"plan": "requests"}},
             ]),
         )
         self.enterContext(patch.object(multi_graph, "open_mcp_client", self.open_session))
@@ -80,11 +81,13 @@ class MultiGraphTests(unittest.IsolatedAsyncioTestCase):
         if path == "/api/search":
             traces = [{"traceID": trace_id} for trace_id in self.search_ids]
             return httpx.Response(200, json={"traces": traces})
+        if path in self.details:
+            return httpx.Response(200, json=self.details[path])
         self.assertEqual(path, f"/api/traces/{TRACE_ID}")
         return httpx.Response(self.detail_status, json=self.detail)
 
-    async def run_graph(self, symptom="检查 Order"):
-        event = incident().model_copy(update={"symptom": symptom})
+    async def run_graph(self, symptom="检查 Order", service="order"):
+        event = incident().model_copy(update={"symptom": symptom, "service_name": service})
         trace = InvestigationTrace(self.store, "multi", "mcp")
         _, result = await workflow.run_investigation(event, trace=trace)
         report = json.loads((self.store.folder / "report.json").read_bytes())
@@ -110,8 +113,8 @@ class MultiGraphTests(unittest.IsolatedAsyncioTestCase):
 
         self.model.ainvoke.side_effect = recover
         result, report, events = await self.run_graph("只看指标")
-        self.assertEqual((result["model_rounds"], report["model_calls"]), (1, 3))
-        self.assertEqual(len(self.requests), 1)
+        self.assertEqual((result["model_rounds"], report["model_calls"]), (0, 2))
+        self.assertEqual(len(self.requests), 3)
         first, second = self.model.ainvoke.await_args_list
         self.assertEqual(first, second)
         self.assertEqual(events[-1]["model_retries"], 1)
@@ -121,8 +124,11 @@ class MultiGraphTests(unittest.IsolatedAsyncioTestCase):
         result, report, events = await self.run_graph("只看指标")
         skipped = result["branch_results"][multi_graph.LOGS_TRACES_TASK]
         self.assertEqual((skipped["status"], skipped["tool_attempts"]), ("skipped", 0))
-        self.assertEqual([request.url.path for request in self.requests], ["/api/v1/query_range"])
-        self.assertEqual(report["model_calls"], 2)
+        self.assertEqual([request.url.path for request in self.requests], ["/api/v1/query_range"] * 3)
+        self.assertEqual(report["model_calls"], 1)
+        self.model.bind_tools.assert_not_called()
+        self.assertEqual([r.query["metric"] for r in result["evidence"].values()],
+                         ["up", "errors", "latency_p95"])
         self.assertEqual([event["task_ids"] for event in events if event["event"] == "aggregate"],
                          [[multi_graph.LOGS_TRACES_TASK, multi_graph.METRICS_TASK]])
         self.model.ainvoke.assert_awaited_once()
@@ -193,22 +199,21 @@ class MultiGraphTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("query_logs" in error for error in report["tool_errors"]))
         self.assertTrue(any("Order 业务日志" in gap for gap in report["missing_evidence"]))
 
-    async def test_shared_budget_allows_three_decisions_and_seven_tools(self):
+    async def test_shared_budget_allows_two_decisions_and_seven_tools(self):
         self.search_ids = [TRACE_ID, "b" * 32]
 
         async def choose(messages, *, reasoning_effort=None):
             if "补查方案" in messages[0].content:
-                name, args = "select_metrics", {"plan": "overview"}
-            elif "Logs/Traces" in messages[0].content:
-                name, args = "get_trace", {"trace_id": TRACE_ID}
+                name, args = "select_metrics", {"plan": "requests"}
             else:
-                name, args = "query_metrics", {"metric": "up"}
+                self.assertIn("Logs/Traces", messages[0].content)
+                name, args = "get_trace", {"trace_id": TRACE_ID}
             return AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": name}])
 
         self.model.bind_tools.return_value.ainvoke.side_effect = choose
         result, report, events = await self.run_graph()
-        self.assertEqual((result["tool_attempts"], result["model_rounds"]), (7, 3))
-        self.assertEqual(report["model_calls"], 4)
+        self.assertEqual((result["tool_attempts"], result["model_rounds"]), (7, 2))
+        self.assertEqual(report["model_calls"], 3)
         self.assertEqual(sum(e["event"] == "tool_result" for e in events), 7)
         self.assertEqual(len(self.requests), 7)
 
@@ -232,11 +237,11 @@ class MultiGraphTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(receipt["tool_attempts"], 1)
         self.assertEqual(receipt["evidence"][0].service_names, ["payment"])
         self.assertEqual(receipt["evidence"][0].query["metric"], "up")
-        self.assertEqual(result["tool_attempts"], 4)
+        self.assertEqual(result["tool_attempts"], 6)
         self.assertEqual([event["next_node"] for event in events if event["event"] == "aggregate"],
                          ["followup", "finish"])
         self.assertCountEqual([request.url.path for request in self.requests],
-                              ["/api/v1/query_range", "/api/v1/query_range",
+                              ["/api/v1/query_range"] * 4 + [
                                "/loki/api/v1/query_range", f"/api/traces/{TRACE_ID}"])
         self.writer.assert_called_once()
 
@@ -246,7 +251,15 @@ class MultiGraphTests(unittest.IsolatedAsyncioTestCase):
             {"event": "db_pool_wait_timeout", "trace_id": "b" * 32},
             {"event": "db_pool_wait_timeout", "trace_id": TRACE_ID},
         ]
-        result, _, _ = await self.run_graph()
+        self.model.bind_tools.return_value.ainvoke.return_value = AIMessage(content="", tool_calls=[
+            {"name": "select_metrics", "id": str(i), "args": {"plan": metric}}
+            for i, metric in enumerate(["pool_timeouts", "pool_in_use"])
+        ])
+        result, _, events = await self.run_graph()
+        choice = next(e for e in events if e["event"] == "tool_selection")
+        self.assertEqual(choice["decisions"], ["accepted", "over_budget"])
+        extra, = result["branch_results"][multi_graph.EXTRA_METRICS_TASK]["evidence"]
+        self.assertEqual((extra.service_names, extra.query["metric"]), (["payment"], "pool_timeouts"))
         receipt = result["branch_results"][FOLLOWUP_TASK]
         record, = receipt["evidence"]
         self.assertEqual(record.kind, "logs")
@@ -254,7 +267,7 @@ class MultiGraphTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(record.query["event"], "db_pool_wait_timeout")
         self.assertEqual(record.query["trace_id"], TRACE_ID)
         self.assertEqual(record.observations["logs"], [self.payment_rows[1]])
-        self.assertEqual((receipt["tool_attempts"], result["tool_attempts"]), (1, 4))
+        self.assertEqual((receipt["tool_attempts"], result["tool_attempts"]), (1, 7))
 
     async def test_trace_without_order_logs_can_trigger_payment_check(self):
         self.search_ids = [TRACE_ID]
@@ -278,11 +291,80 @@ class MultiGraphTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_exhausted_budget_skips_followup_and_saves_report(self):
         self.log_rows = [{"event": "payment_timeout", "trace_id": TRACE_ID}]
-        with patch("agent.investigation.multi_evidence.MAX_TOOL_ATTEMPTS", 3):
+        with patch("agent.investigation.multi_evidence.MAX_TOOL_ATTEMPTS", 5):
             result, _, events = await self.run_graph()
         self.assertIsNone(result["followup_plan"])
         self.assertNotIn(FOLLOWUP_TASK, result["branch_results"])
-        self.assertEqual(result["tool_attempts"], 3)
+        self.assertEqual(result["tool_attempts"], 5)
         self.assertEqual([event["next_node"] for event in events if event["event"] == "aggregate"],
                          ["finish"])
         self.writer.assert_called_once()
+
+    async def test_payment_logs_include_non_pool_failures(self):
+        resource = self.detail["resourceSpans"][0]
+        resource["resource"]["attributes"][0]["value"]["stringValue"] = "payment"
+        resource["scopeSpans"][0]["spans"][0]["name"] = "POST /payments"
+        self.payment_rows = [
+            {"event": "request_completed", "status_code": 200, "trace_id": "b" * 32},
+            {"event": "request_completed", "status_code": 503, "trace_id": TRACE_ID},
+        ]
+        result, _, _ = await self.run_graph(service="payment")
+        logs, detail = result["branch_results"][multi_graph.LOGS_TRACES_TASK]["evidence"]
+        self.assertIsNone(logs.query["event"])
+        self.assertEqual(detail.query["trace_id"], TRACE_ID)
+
+    async def test_second_trace_can_trigger_followup_after_mixed_calls(self):
+        second = "b" * 32
+        self.log_rows = [
+            {"event": "request_completed", "status_code": 503, "trace_id": TRACE_ID},
+            {"event": "request_completed", "status_code": 504, "trace_id": second},
+        ]
+        payload = trace_payload()
+        span = payload["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+        span["attributes"] = [{"key": "http.status_code", "value": {"intValue": "504"}}]
+        self.details[f"/api/traces/{second}"] = payload
+        self.model.bind_tools.return_value.ainvoke.return_value = AIMessage(content="", tool_calls=[
+            {"name": "get_trace", "id": str(i), "args": {"trace_id": value}}
+            for i, value in enumerate(["c" * 32, TRACE_ID, TRACE_ID, second])
+        ])
+        result, _, events = await self.run_graph()
+        choice = next(e for e in events if e["event"] == "tool_selection")
+        self.assertEqual(choice["decisions"], ["invalid_value", "accepted", "duplicate", "accepted"])
+        self.assertEqual(choice["selected"], [TRACE_ID, second])
+        self.assertEqual(result["followup_plan"]["match_value"], second)
+        self.assertEqual(result["tool_attempts"], 7)
+
+    async def test_multiple_supplements_use_remaining_budget(self):
+        self.model.bind_tools.return_value.ainvoke.return_value = AIMessage(content="", tool_calls=[
+            {"name": "select_metrics", "id": str(i), "args": {"plan": value}}
+            for i, value in enumerate(["up", "requests", "requests", "pool_in_use", "pool_timeouts"])
+        ])
+        result, _, events = await self.run_graph(service="payment")
+        choice = next(e for e in events if e["event"] == "tool_selection")
+        self.assertEqual(choice["decisions"],
+                         ["invalid_value", "accepted", "duplicate", "accepted", "over_budget"])
+        extra = result["branch_results"][multi_graph.EXTRA_METRICS_TASK]["evidence"]
+        self.assertEqual([e.query["metric"] for e in extra], ["requests", "pool_in_use"])
+        self.assertEqual(result["tool_attempts"], 7)
+
+    async def test_invalid_trace_choices_fall_back_to_first_candidate(self):
+        self.search_ids = [TRACE_ID, "b" * 32]
+        self.model.bind_tools.return_value.ainvoke.return_value = AIMessage(content="", tool_calls=[
+            {"name": "other", "id": "1", "args": {"trace_id": "b" * 32}},
+            {"name": "get_trace", "id": "2", "args": {"trace_id": TRACE_ID, "extra": True}},
+        ])
+        result, _, events = await self.run_graph("只查调用链")
+        choice = next(e for e in events if e["event"] == "tool_selection")
+        self.assertEqual(choice["decisions"], ["wrong_tool", "invalid_args"])
+        self.assertEqual(choice["fallback_reason"], "no_valid_calls")
+        self.assertEqual(choice["selected"], [TRACE_ID])
+        self.assertEqual(result["tool_attempts"], 3)
+
+    async def test_optional_supplement_can_decline_without_fallback(self):
+        self.model.bind_tools.return_value.ainvoke.return_value = AIMessage(content="无需补查")
+        result, _, events = await self.run_graph()
+        choice = next(e for e in events if e["event"] == "tool_selection")
+        self.assertIsNone(choice["fallback_reason"])
+        self.assertEqual(choice["selected"], [])
+        self.assertEqual(result["tool_attempts"], 5)
+        self.assertFalse(any("extra_metrics" in gap for gap in result["missing_evidence"]))

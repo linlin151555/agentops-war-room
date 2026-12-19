@@ -27,7 +27,7 @@ def aggregate_evidence(state: MultiInvestigationState, store: EvidenceStore):
     for task_id, receipt in sorted(receipts.items()):
         tool_errors.extend(f"{task_id}: {error}" for error in receipt["tool_errors"])
         missing.extend(f"{task_id}: {item}" for item in receipt["unresolved"])
-        if receipt["status"] == "skipped":
+        if receipt["status"] == "skipped" and task_id.startswith("initial:"):
             missing.append(f"{task_id} 本轮未分配任务")
         for record in receipt["evidence"]:
             if (
@@ -135,22 +135,18 @@ def plan_followup(
         return None
 
     observed = [r for r in evidence.values() if r.quality == "observed"]
-    detail = next((r for r in observed if r.kind == "trace"), None)
-    selected = detail.query.get("trace_id") if detail else None
+    details = [r for r in observed if r.kind == "trace"]
     rows = [(r, row) for r in observed if r.kind == "logs" and "order" in r.service_names
             for row in r.observations.get("logs", [])]
 
-    # 优先核对已展开的链路，避免混合故障时选中另一笔订单。
-    fallback = None
-    for record, row in rows:
-        if row.get("event") not in PAYMENT_FAILURES:
-            continue
-        plan = payment_check(record, row, row["event"])
-        if plan and (not selected or row.get("trace_id") == selected):
-            return plan
-        fallback = fallback or plan
-
-    if detail and selected:
+    # 按展开顺序核对各条链路，最后才考虑未展开的异常日志。
+    for detail in details:
+        for record, row in rows:
+            if (row.get("trace_id") == detail.query.get("trace_id")
+                    and row.get("event") in PAYMENT_FAILURES):
+                plan = payment_check(record, row, row["event"])
+                if plan:
+                    return plan
         spans = detail.observations.get("spans", [])
         if any(s.get("service_name") == "payment" and s.get("name") == "db.pool_hold"
                and s.get("error_type") == "TimeoutError" for s in spans):
@@ -167,4 +163,9 @@ def plan_followup(
             return payment_check(detail, detail.query, f"POST /orders {status}")
 
     # 搜索可能只展开无关的 SELECT，仍可单独核对有明确异常的 Order 日志。
-    return fallback
+    for record, row in rows:
+        if row.get("event") in PAYMENT_FAILURES:
+            plan = payment_check(record, row, row["event"])
+            if plan:
+                return plan
+    return None
