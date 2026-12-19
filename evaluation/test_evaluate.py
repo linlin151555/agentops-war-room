@@ -120,16 +120,23 @@ class EvaluationTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_single_limits(self):
         async def metric(call, incident, store, client):
-            return store.save(source="prometheus", kind="metrics", service="order",
-                              start=incident.start, end=incident.end, query={}, payload={},
+            args = call["args"]
+            return store.save(source="prometheus", kind="metrics", service=args["service_name"],
+                              start=incident.start, end=incident.end, query=args, payload={},
                               observations={"sample_count": 1}, quality="observed", summary="样本")
 
         for sizes, reason in [([8], "max_tool_calls"), ([1, 1, 1], "max_rounds"),
                               ([2, 3, 2], "max_tool_calls"), ([3, 4], "max_tool_calls")]:
             agent, report = AsyncMock(), AsyncMock()
+            # 跨轮使用不同的实际查询，避免相同参数命中证据复用而测不到预算边界。
+            queries = (
+                {"service_name": service, "metric": name}
+                for service in ("order", "payment")
+                for name in ("up", "errors", "requests", "latency_p95")
+            )
             agent.ainvoke.side_effect = [
                 AIMessage(content="", tool_calls=[
-                    {"name": "query_metrics", "args": {}, "id": f"m{i}-{j}"}
+                    {"name": "query_metrics", "args": next(queries), "id": f"m{i}-{j}"}
                     for j in range(n)]) for i, n in enumerate(sizes)]
             report.ainvoke.return_value = AIMessage(content=json.dumps({
                 **draft(), "conclusion": "insufficient_evidence", "hypotheses": [], "findings": [],
