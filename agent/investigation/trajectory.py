@@ -12,8 +12,8 @@ from anyio import current_effective_deadline, current_time
 from openai import APIConnectionError, InternalServerError
 
 from agent.config import MODEL_NAME, MODEL_TIMEOUT_SECONDS
-from agent.investigation.budget import DEADLINE_SECONDS, retry_budget
-from agent.investigation.model import reasoning_options
+from agent.investigation.budget import DEADLINE_SECONDS, MAX_REPORT_REPAIRS, retry_budget
+from agent.investigation.model import reasoning_options, report_options
 from agent.schemas import now_utc
 from agent.investigation.state import InvestigationProgress
 from agent.storage import EvidenceStore
@@ -56,6 +56,7 @@ class InvestigationTrace:
         self.deadline = perf_counter() + DEADLINE_SECONDS
         self.retry_limit = retry_budget(workflow)
         self.model_retries = 0
+        self.report_repairs = 0
         self.finished = False
         self.active_calls: dict[str, tuple[str, float, dict]] = {}
 
@@ -103,6 +104,7 @@ class InvestigationTrace:
             "investigation_finished", status=status, stop_reason=reason,
             model_rounds=self.progress.model_rounds, model_calls=self.progress.model_calls,
             tool_attempts=self.progress.tool_attempts, model_retries=self.model_retries,
+            report_repairs=self.report_repairs,
         )
         self.finished = True
 
@@ -172,16 +174,31 @@ def reserve_retry(trace: InvestigationTrace, role: str, exc: Exception) -> float
     return timeout if reason == "retry" else 0
 
 
+def reserve_report_repair(trace: InvestigationTrace, issue: dict) -> tuple[float, str]:
+    remaining = min(trace.deadline - perf_counter(), current_effective_deadline() - current_time())
+    timeout = min(MODEL_TIMEOUT_SECONDS, remaining - 5)
+    if trace.report_repairs >= MAX_REPORT_REPAIRS:
+        reason = "budget_exhausted"
+    elif timeout < min(10, MODEL_TIMEOUT_SECONDS):
+        reason = "insufficient_time"
+    else:
+        reason = "repair"
+        trace.report_repairs += 1
+    trace.emit("report_repair_decision", reason=reason, error_code=issue["code"],
+               path=issue["path"], remaining_seconds=round(max(0, remaining), 3))
+    return (timeout if reason == "repair" else 0), reason
+
+
 async def invoke_model(
     model, messages, *, trace: InvestigationTrace | None = None,
-    progress: InvestigationProgress | None = None, role: str, **fields,
+    progress: InvestigationProgress | None = None, role: str, repair_timeout: float | None = None, **fields,
 ):
     if trace is not None:
         progress = trace.progress
     if progress is not None and role != "report":
         progress.model_rounds += 1
 
-    options = reasoning_options(role)
+    options = report_options() if role == "report" else reasoning_options(role)
     size = model_input_bytes(messages)
 
     async def attempt(timeout, retry):
@@ -189,7 +206,7 @@ async def invoke_model(
             progress.model_calls += 1
         with trace_call(trace, "model", role=role, model_name=MODEL_NAME, **options,
                         input_bytes=size, timeout_seconds=timeout, retry=retry, **fields) as event:
-            async with asyncio.timeout(timeout if retry else None):
+            async with asyncio.timeout(timeout if retry or repair_timeout is not None else None):
                 reply = await model.ainvoke(messages, **options)
             usage = getattr(reply, "usage_metadata", None) or {}
             metadata = getattr(reply, "response_metadata", None) or {}
@@ -198,6 +215,8 @@ async def invoke_model(
                          finish_reason=metadata.get("finish_reason"))
             return reply
 
+    if repair_timeout is not None:
+        return await attempt(repair_timeout, False)
     try:
         return await attempt(MODEL_TIMEOUT_SECONDS, False)
     except (TimeoutError, ConnectionError, APIConnectionError, InternalServerError) as exc:

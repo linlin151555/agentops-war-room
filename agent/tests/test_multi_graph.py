@@ -48,7 +48,7 @@ class MultiGraphTests(unittest.IsolatedAsyncioTestCase):
             side_effect=lambda: EvidenceClient(transport=httpx.MockTransport(self.backend)),
         ))
 
-    async def write_draft(self, messages, *, reasoning_effort=None):
+    async def write_draft(self, messages, *, reasoning_effort=None, response_format=None):
         context = json.loads(messages[-1].content)
         ids = [item["evidence_id"] for item in context["evidence"]]
         return AIMessage(content=json.dumps(draft(*ids)))
@@ -238,6 +238,14 @@ class MultiGraphTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(receipt["evidence"][0].service_names, ["payment"])
         self.assertEqual(receipt["evidence"][0].query["metric"], "up")
         self.assertEqual(result["tool_attempts"], 6)
+        context = json.loads(self.model.ainvoke.await_args.args[0][-1].content)
+        aliases = result["evidence_map"]
+        self.assertEqual(list(aliases), [f"E{i}" for i in range(1, 7)])
+        self.assertEqual({e["evidence_id"] for e in context["evidence"]}, set(aliases))
+        self.assertTrue(context["associations"])
+        self.assertFalse(any(key in json.dumps(context) for key in result["evidence"]))
+        self.assertEqual(aliases[context["followup_plan"]["evidence_id"]],
+                         result["followup_plan"]["evidence_id"])
         self.assertEqual([event["next_node"] for event in events if event["event"] == "aggregate"],
                          ["followup", "finish"])
         self.assertCountEqual([request.url.path for request in self.requests],
@@ -368,3 +376,24 @@ class MultiGraphTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(choice["selected"], [])
         self.assertEqual(result["tool_attempts"], 5)
         self.assertFalse(any("extra_metrics" in gap for gap in result["missing_evidence"]))
+
+    async def test_invalid_draft_repaired_without_repeating_collection(self):
+        bad = dict(draft("E1"), missing_evidence_note=None)
+        self.model.ainvoke.side_effect = [
+            AIMessage(content=json.dumps(bad)),
+            AIMessage(content=json.dumps(draft("E1", "E2", "E3"))),
+        ]
+        result, report, events = await self.run_graph("只看指标")
+        self.assertEqual((result["model_rounds"], report["model_calls"]), (0, 2))
+        self.assertEqual(len(self.requests), 3)
+        self.assertEqual(report["report_repair"]["status"], "accepted")
+        self.assertEqual(events[-1]["report_repairs"], 1)
+        self.assertEqual(events[-1]["model_retries"], 0)
+        first, second = self.model.ainvoke.await_args_list
+        self.assertEqual(first.args[0][1], second.args[0][1])
+        feedback = json.loads(second.args[0][-1].content)
+        self.assertEqual(feedback["allowed_evidence_ids"], ["E1", "E2", "E3"])
+        self.assertEqual(feedback["path"], "missing_evidence_note")
+        self.assertEqual(feedback["error_code"], "extra_forbidden")
+        self.assertEqual(json.loads(feedback["draft"]), bad)
+        self.writer.assert_called_once()

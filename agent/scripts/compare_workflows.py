@@ -15,7 +15,7 @@ from agent.config import (
     MODEL_TIMEOUT_SECONDS,
     PROJECT_ROOT,
 )
-from agent.investigation.budget import MAX_ROUNDS, MAX_TOOLS
+from agent.investigation.budget import MAX_REPORT_REPAIRS, MAX_ROUNDS, MAX_TOOLS
 from agent.schemas import IncidentCreate
 from agent.scripts._smoke import add_window_arguments, parse_incident
 from agent.investigation.service import DEADLINE_SECONDS
@@ -111,6 +111,8 @@ async def measure(incident: IncidentCreate, workflow: str, *, execute=None) -> d
         "model_rounds": trace.progress.model_rounds,
         "model_calls": model_calls,
         "model_retries": trace.model_retries,
+        "report_repairs": trace.report_repairs,
+        "repair_status": report.get("report_repair", {}).get("status"),
         "retry_seconds": round(sum(e["elapsed_ms"] for e in retries) / 1000, 3),
         "retry_succeeded": any(e["status"] == "ok" for e in retries),
         **token_totals(events, model_calls),
@@ -140,8 +142,8 @@ async def compare(incident: IncidentCreate, *, case: str | None = None) -> int:
             "max_retries": MODEL_MAX_RETRIES,
         },
         "limits": {
-            "single": {"tool_attempts": MAX_TOOLS, "model_rounds": MAX_ROUNDS, "report_calls": 1},
-            "multi": {"tool_attempts": MAX_TOOLS, "model_rounds": MAX_ROUNDS, "report_calls": 1},
+            "single": {"tool_attempts": MAX_TOOLS, "model_rounds": MAX_ROUNDS, "report_calls": 1, "report_repairs": MAX_REPORT_REPAIRS},
+            "multi": {"tool_attempts": MAX_TOOLS, "model_rounds": MAX_ROUNDS, "report_calls": 1, "report_repairs": MAX_REPORT_REPAIRS},
         },
         "runs": runs,
         "comparison_notes": None,

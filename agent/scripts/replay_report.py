@@ -12,18 +12,20 @@ from uuid import uuid4
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from agent.config import MODEL_MAX_RETRIES, MODEL_NAME, MODEL_TIMEOUT_SECONDS
-from agent.investigation.model import build_model, reasoning_options
+from agent.investigation.model import build_model, report_options
 from agent.investigation.projection import model_evidence, model_json
-from agent.investigation.prompts import REPORT_SYSTEM_PROMPT
-from agent.investigation.reporting import effective_records, save_report, verified_raw_ref
+from agent.investigation.prompts import REPORT_SYSTEM_PROMPT, REPORT_TEXT_PROMPT
+from agent.investigation.reporting import (
+    effective_records, number_report_evidence, save_report, verified_raw_ref,
+    tools_unavailable, tools_unavailable_draft,
+)
 from agent.investigation.request_facts import request_facts
 from agent.investigation.trajectory import error_causes, model_input_bytes
 from agent.schemas import Evidence, IncidentCreate
 from agent.storage import ROOT, EvidenceStore, json_bytes
 
 
-def replay(source: EvidenceStore, output: Path, model=None, *, timeout_seconds=MODEL_TIMEOUT_SECONDS,
-           reasoning_effort=None):
+def prepare_replay(source: EvidenceStore, output: Path):
     original = json.loads((source.folder / "report.json").read_bytes())
     incident = IncidentCreate.model_validate(original["incident"])
     evidence = {k: Evidence.model_validate(v)
@@ -43,14 +45,30 @@ def replay(source: EvidenceStore, output: Path, model=None, *, timeout_seconds=M
         "request_facts": request_facts(records),
         "tool_errors": original["tool_errors"],
     }
+    evidence_map = number_report_evidence(context)
+    (folder / "evidence_map.json").write_bytes(json_bytes(evidence_map))
     (folder / "context.json").write_bytes(json_bytes(context))
-    (folder / "prompt.txt").write_text(REPORT_SYSTEM_PROMPT, encoding="utf8")
-    print("固定证据", len(records), folder)
+    return original, store, incident, evidence, context, evidence_map
+
+
+def replay(source: EvidenceStore, output: Path, model=None, *, timeout_seconds=MODEL_TIMEOUT_SECONDS,
+           reasoning_effort=None, structured=True):
+    original, store, incident, evidence, context, evidence_map = prepare_replay(source, output)
+    folder = store.folder
+    prompt = REPORT_SYSTEM_PROMPT if structured else REPORT_TEXT_PROMPT
+    (folder / "prompt.txt").write_text(prompt, encoding="utf8")
+    print("固定证据", len(context["evidence"]), folder)
     payload = model_json(context)
-    messages = [SystemMessage(content=REPORT_SYSTEM_PROMPT), HumanMessage(content=payload)]
-    options = reasoning_options("report", reasoning_effort)
+    messages = [SystemMessage(content=prompt), HumanMessage(content=payload)]
+    options = report_options(reasoning_effort, structured=structured)
+    baseline = {
+        "status": original.get("report_status"),
+        "conclusion": original.get("conclusion"),
+        "validation_issue": original.get("validation_issue"),
+    }
+    print("原报告", baseline)
     settings = {
-        **options,
+        **options, "structured": structured,
         "role": "report", "model_name": MODEL_NAME,
         "timeout_seconds": timeout_seconds,
         "max_retries": MODEL_MAX_RETRIES,
@@ -60,6 +78,19 @@ def replay(source: EvidenceStore, output: Path, model=None, *, timeout_seconds=M
     (folder / "settings.json").write_bytes(json_bytes(settings))
     if model is None:
         return
+    if tools_unavailable(evidence, original["tool_errors"]):
+        report = save_report(store, {
+            "incident": incident, "evidence": evidence, "tool_errors": original["tool_errors"],
+            "model_rounds": 0, "tool_attempts": 0, "report_draft": tools_unavailable_draft(),
+        }, model_calls=0)
+        result = {
+            "baseline": baseline, "stop_reason": "tools_unavailable", "model_calls": 0,
+            "seconds": 0, "usage": None, "status": report["report_status"],
+            "complete": report["report_status"] == "validated", "conclusion": report["conclusion"],
+        }
+        (folder / "result.json").write_bytes(json_bytes(result))
+        print("跳过报告模型", result)
+        return result["complete"]
     print("报告模型调用", settings, flush=True)
     start = perf_counter()
     try:
@@ -68,7 +99,7 @@ def replay(source: EvidenceStore, output: Path, model=None, *, timeout_seconds=M
         # 只记录异常类型，不将请求内容或认证信息写入结果。
         causes = error_causes(exc)
         error = type(exc).__name__
-        failure = {**settings, "error": error, "causes": causes, "status": "failed",
+        failure = {**settings, "baseline": baseline, "error": error, "causes": causes, "status": "failed",
                    "timed_out": any("timeout" in name.lower() for name in [error, *causes]),
                    "complete": False, "usage": None,
                    "seconds": round(perf_counter() - start, 3)}
@@ -78,10 +109,10 @@ def replay(source: EvidenceStore, output: Path, model=None, *, timeout_seconds=M
     elapsed = perf_counter() - start
     report = save_report(store, {
         "incident": incident, "evidence": evidence, "tool_errors": original["tool_errors"],
-        "model_rounds": 0, "tool_attempts": 0, "report_draft": reply.text,
+        "model_rounds": 0, "tool_attempts": 0, "report_draft": reply.text, "evidence_map": evidence_map,
     }, model_calls=1)
     finish = reply.response_metadata.get("finish_reason")
-    result = {**settings, "seconds": round(elapsed, 3), "usage": reply.usage_metadata,
+    result = {**settings, "baseline": baseline, "seconds": round(elapsed, 3), "usage": reply.usage_metadata,
               "finish_reason": finish, "timed_out": False,
               "complete": report["report_status"] == "validated" and finish not in ("length", "max_tokens"),
               "status": report["report_status"], "conclusion": report["conclusion"]}
@@ -99,19 +130,36 @@ def replay(source: EvidenceStore, output: Path, model=None, *, timeout_seconds=M
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("investigations", nargs="+")
-    parser.add_argument("--execute", action="store_true", help="每份调查调用一次真实报告模型")
+    parser.add_argument("--execute", action="store_true", help="执行报告回放，采证全部失败时跳过报告模型")
     parser.add_argument("--timeout", type=float, default=MODEL_TIMEOUT_SECONDS,
                         help="仅本次报告回放的请求超时秒数，默认沿用模型配置（60 秒）")
     parser.add_argument("--reasoning-effort", choices=("low", "high", "max"),
                         help="GLM-5.4 报告思考档位，优先于环境变量，默认 low")
+    parser.add_argument("--compare-formats", action="store_true",
+                        help="按相同证据分别运行原提示词和结构化报告，每份调查最多两次报告请求")
     args = parser.parse_args()
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("--timeout 必须为有限正数")
     output = ROOT.parent / "repair" / "10" / uuid4().hex
-    sources = [EvidenceStore(investigation_id=i) for i in dict.fromkeys(args.investigations)]
+    sources = [EvidenceStore(ROOT, investigation_id=i) for i in dict.fromkeys(args.investigations)]
     model = build_model(timeout_seconds=args.timeout) if args.execute else None
-    results = [replay(source, output, model, timeout_seconds=args.timeout,
-                      reasoning_effort=args.reasoning_effort) for source in sources]
+    results = []
+    comparison = {}
+    modes = ("text", "structured") if args.compare_formats else ("structured",)
+    for source in sources:
+        pair = {}
+        for mode in modes:
+            target = output / mode if args.compare_formats else output
+            print("报告模式", mode)
+            results.append(replay(source, target, model, timeout_seconds=args.timeout,
+                                  reasoning_effort=args.reasoning_effort, structured=mode == "structured"))
+            if args.compare_formats and args.execute:
+                pair[mode] = json.loads((target / source.investigation_id / "result.json").read_bytes())
+        if pair:
+            comparison[source.investigation_id] = pair
+            (output / "comparison.json").write_bytes(json_bytes(comparison))
+    if comparison:
+        print("报告格式对照", output / "comparison.json")
     if False in results:
         raise SystemExit(1)
 

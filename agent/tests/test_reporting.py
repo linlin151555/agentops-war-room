@@ -22,15 +22,54 @@ class ReportTests(unittest.TestCase):
             observations={}, quality=quality,
         )
 
-    def report(self, proposal):
+    def report(self, proposal, **options):
         return save_report(self.store, {
             "incident": incident(),
             "evidence": {self.record.evidence_id: self.record},
             "report_draft": proposal,
+            **options,
             "model_rounds": 1,
             "tool_attempts": 1,
             "tool_errors": [],
         })
+
+    def test_short_ids_restore_findings_and_hypotheses_before_validation(self):
+        proposal = draft("E1")
+        proposal["conclusion"] = "likely_cause"
+        proposal["hypotheses"] = [
+            {"explanation": "待复核", "confidence": "low", "evidence_ids": ["E1"]},
+        ]
+        key = self.record.evidence_id
+        report = self.report(json.dumps(proposal), evidence_map={"E1": key})
+        self.assertEqual(report["report_status"], "validated")
+        for section in ("findings", "hypotheses"):
+            self.assertEqual(report[section][0]["evidence_ids"], [key])
+        self.assertEqual(report["evidence_links"], {key: self.record.raw_ref})
+
+    def test_invalid_alias_preserves_original_draft_and_position(self):
+        mapping = {"E1": self.record.evidence_id}
+        for wrong in ("E2", "E01", "R1", self.record.evidence_id):
+            with self.subTest(wrong=wrong):
+                proposal = draft("E1")
+                proposal["findings"][0]["evidence_ids"].append(wrong)
+                text = json.dumps(proposal)
+                report = self.report(text, evidence_map=mapping)
+                self.assertEqual(report["report_status"], "fallback")
+                self.assertEqual(report["validation_issue"], {
+                    "code": "foreign_evidence", "path": "findings[0].evidence_ids[1]",
+                    "evidence_ids": [wrong],
+                })
+                rejected = json.loads((self.store.folder / "rejected_draft.json").read_bytes())
+                self.assertEqual(rejected["draft_text"], text)
+                self.assertEqual(rejected["evidence_map"], mapping)
+
+    def test_short_id_cannot_bypass_ownership_or_raw_verification(self):
+        text = json.dumps(draft("E1"))
+        report = self.report(text, evidence_map={"E1": "ev_" + "0" * 24})
+        self.assertEqual(report["validation_issue"]["code"], "foreign_evidence")
+        (self.store.folder / self.record.raw_ref).write_bytes(b"{}")
+        report = self.report(text, evidence_map={"E1": self.record.evidence_id})
+        self.assertEqual(report["validation_issue"]["code"], "invalid_evidence")
 
     def test_fenced_json_produces_validated_report_and_markdown(self):
         evidence_id = self.record.evidence_id

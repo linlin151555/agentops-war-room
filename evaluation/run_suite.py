@@ -183,6 +183,8 @@ def inspect_rows(folder, repeats, offset, replay, selected=None, *, historical=F
     # 历史基线允许读取独立重试组，续跑仍须严格匹配本批配置。
     if historical:
         for method in ("single", "multi"):
+            if "report_repairs" not in plan["limits"][method]:
+                expected[method].pop("report_repairs", None)
             expected[method].pop("model_retries", None)
             if plan["limits"][method].get("model_retries") == 1:
                 expected[method]["model_retries"] = 1
@@ -228,7 +230,7 @@ def summary(row):
     return {key: row.get(key) for key in (
         "investigation_id", "status", "stop_reason", "conclusion", "seconds",
         "limits", "tool_attempts", "model_rounds", "model_calls", "model_retries", "retry_seconds",
-        "retry_succeeded", "input_tokens", "output_tokens", "incident_sha256")}
+        "report_repairs", "repair_status", "retry_succeeded", "input_tokens", "output_tokens", "incident_sha256")}
 
 
 def suite(run, execute, selection=None, baseline=None):
@@ -265,7 +267,7 @@ def suite(run, execute, selection=None, baseline=None):
             planned = sum(k.endswith("-" + method) for k in keys) if keys else n
             pending = planned - sum(r["workflow"] == method for r in rows)
             cap = evaluate.limits(method)
-            calls += pending * (cap["model_rounds"] + cap["report_calls"] + cap.get("model_retries", 0))
+            calls += pending * (cap["model_rounds"] + cap["report_calls"] + cap.get("report_repairs", 0) + cap.get("model_retries", 0))
         print(code, *(keys or []), f"已有 {len(rows)}/{total}", "回放" if replay else ("复用窗口" if folder else "新窗口"))
         if baseline:
             check(code in original, f"基线没有 {code}")
@@ -281,10 +283,11 @@ def suite(run, execute, selection=None, baseline=None):
                 if previous != current:
                     print("预算变化（工具/采证）", f"{previous['tool_attempts']}/{previous['model_rounds']}",
                           "→", f"{current['tool_attempts']}/{current['model_rounds']}")
+                    print("报告修正额度", previous.get("report_repairs", 0), "→", current.get("report_repairs", 0))
                     print("额外模型重试", previous.get("model_retries", 0), "→", current.get("model_retries", 0))
                 comparisons[f"{code}/{key}"] = {"before": summary(index[key])}
                 print("基线", baseline, code, key, index[key].get("conclusion"), index[key].get("seconds"))
-    print(f"批次 {run.name}，剩余 {remaining} 次调查，最多 {calls} 次模型调用（含应用层重试）", flush=True)
+    print(f"批次 {run.name}，剩余 {remaining} 次调查，最多 {calls} 次模型调用（含报告修正和应用层重试）", flush=True)
     if not execute:
         return
     if calls:

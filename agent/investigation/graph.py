@@ -18,7 +18,11 @@ from agent.investigation.request_facts import request_facts
 from agent.investigation.model import TOOL_REGISTRY, build_agent_model, build_model
 from agent.investigation.prompts import REPORT_SYSTEM_PROMPT, build_investigation_messages
 from agent.investigation.projection import LOG_FIELDS, model_evidence, model_json, project_span, trace_details
-from agent.investigation.reporting import at_log_limit, effective_records, log_scope, save_report
+from agent.investigation.report_repair import repair_once
+from agent.investigation.reporting import (
+    at_log_limit, effective_records, log_scope, number_report_evidence,
+    tools_unavailable, tools_unavailable_draft,
+)
 from agent.schemas import BUSINESS_EVENTS, MAX_LOG_ROWS, Evidence, IncidentCreate, now_utc
 from agent.investigation.state import InvestigationProgress, InvestigationState
 from agent.storage import EvidenceStore
@@ -305,6 +309,9 @@ def build_graph(
     elif progress is None:
         progress = InvestigationProgress()
 
+    report_trace = trace or InvestigationTrace(store, "single", transport)
+    report_trace.progress = progress
+
     async def decide(state: InvestigationState):
         reply = await invoke_model(
             agent_model, state["messages"], trace=trace, progress=progress,
@@ -412,6 +419,8 @@ def build_graph(
         return update
 
     async def finish(state: InvestigationState):
+        if tools_unavailable(state["evidence"], state["tool_errors"]):
+            return {"report_draft": tools_unavailable_draft()}
         records = effective_records(state["evidence"].values(), store)
         context = {
             "incident": state["incident"].model_dump(mode="json"),
@@ -419,15 +428,17 @@ def build_graph(
             "request_facts": request_facts(records),
             "tool_errors": state["tool_errors"],
         }
+        evidence_map = number_report_evidence(context)
+        messages = [SystemMessage(content=REPORT_SYSTEM_PROMPT), HumanMessage(content=model_json(context))]
         try:
-            reply = await invoke_model(report_model, [
-                SystemMessage(content=REPORT_SYSTEM_PROMPT),
-                HumanMessage(content=model_json(context)),
-            ], trace=trace, progress=progress, role="report", node="finish")
+            reply = await invoke_model(report_model, messages, trace=trace, progress=progress,
+                                       role="report", node="finish")
         except Exception as exc:
             logger.warning("Report model failed for %s: %s", store.investigation_id, type(exc).__name__)
             return {"report_error": "report_model_failed"}
-        return {"report_draft": reply.text}
+        return await repair_once(report_model, messages, {
+            **state, "report_draft": reply.text, "evidence_map": evidence_map,
+        }, report_trace)
 
     def after_decide(state: InvestigationState):
         return "tools" if state["messages"][-1].tool_calls else "expand_logs"

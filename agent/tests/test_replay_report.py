@@ -6,7 +6,8 @@ from unittest.mock import Mock, patch
 
 from langchain_core.messages import AIMessage
 
-from agent.investigation.prompts import REPORT_SYSTEM_PROMPT
+from agent.investigation.prompts import REPORT_SYSTEM_PROMPT, REPORT_TEXT_PROMPT
+from agent.investigation.reporting import ReportDraft
 from agent.scripts import replay_report
 from agent.scripts.replay_report import replay
 from agent.storage import EvidenceStore, json_bytes
@@ -24,6 +25,73 @@ class ReplayReportTests(unittest.TestCase):
                 replay_report.main()
                 build.assert_called_once_with(timeout_seconds=expected)
                 self.assertEqual(run.call_args.kwargs["timeout_seconds"], expected)
+
+    def test_all_tools_failed_replay_has_no_model_request(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        source = EvidenceStore(root)
+        (source.folder / "report.json").write_bytes(json_bytes({
+            "incident": incident().model_dump(mode="json"), "tool_errors": ["query_logs: RuntimeError"],
+            "report_status": "fallback", "validation_issue": {"code": "too_short"},
+        }))
+        model = Mock()
+        self.assertTrue(replay(source, root / "output", model))
+        model.invoke.assert_not_called()
+        folder = root / "output" / source.investigation_id
+        result = json.loads((folder / "result.json").read_bytes())
+        self.assertEqual(result["baseline"]["validation_issue"]["code"], "too_short")
+        self.assertEqual((result["stop_reason"], result["model_calls"]), ("tools_unavailable", 0))
+        self.assertEqual(result["status"], "validated")
+        self.assertEqual(result["conclusion"], "insufficient_evidence")
+        self.assertFalse((folder / "rejected_draft.json").exists())
+
+    @patch("agent.investigation.model.MODEL_NAME", "glm-5.4")
+    @patch("agent.investigation.model.MODEL_PROVIDER", "openai")
+    def test_format_comparison_isolates_replies_and_preserves_schema_failures(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        source = EvidenceStore(root / "investigations")
+        key = source.investigation_id
+        (source.folder / "report.json").write_bytes(json_bytes({
+            "incident": incident().model_dump(mode="json"), "tool_errors": [],
+        }))
+        invalid = dict(draft(), missing_evidence_note="多余字段")
+        model = Mock()
+        model.invoke.side_effect = [
+            AIMessage(content=json.dumps(invalid)), AIMessage(content=json.dumps(draft())),
+        ]
+        with (patch("sys.argv", ["replay_report", key, "--compare-formats", "--execute"]),
+              patch.object(replay_report, "ROOT", root / "investigations"),
+              patch.object(replay_report, "build_model", return_value=model),
+              self.assertRaises(SystemExit)):
+            replay_report.main()
+        text, structured = model.invoke.call_args_list
+        self.assertEqual(text.args[0][-1].content, structured.args[0][-1].content)
+        self.assertEqual(text.args[0][0].content, REPORT_TEXT_PROMPT)
+        self.assertNotIn("response_format", text.kwargs)
+        self.assertEqual(structured.kwargs["response_format"], {"type": "json_object"})
+        schema = json.loads(structured.args[0][0].content.splitlines()[-1])
+        self.assertEqual(schema, ReportDraft.model_json_schema())
+        self.assertFalse(schema["additionalProperties"])
+        self.assertEqual(schema["$defs"]["Finding"]["properties"]["evidence_ids"]["minItems"], 1)
+        pair = json.loads(next(root.rglob("comparison.json")).read_bytes())[key]
+        self.assertEqual(pair["text"]["validation_issue"]["code"], "extra_forbidden")
+        self.assertTrue(pair["structured"]["complete"])
+
+    def test_structured_output_still_rejects_empty_citations(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        source = EvidenceStore(root)
+        (source.folder / "report.json").write_bytes(json_bytes({
+            "incident": incident().model_dump(mode="json"), "tool_errors": [],
+        }))
+        proposal = draft("E1")
+        proposal["findings"][0]["evidence_ids"] = []
+        model = Mock()
+        model.invoke.return_value = AIMessage(content=json.dumps(proposal))
+        self.assertFalse(replay(source, root / "run", model))
+        rejected = json.loads((root / "run" / source.investigation_id / "rejected_draft.json").read_bytes())
+        self.assertEqual(rejected["validation_issue"]["code"], "too_short")
+        self.assertEqual(rejected["validation_issue"]["path"], "findings[0].evidence_ids")
+        self.assertEqual(rejected["draft_text"], json.dumps(proposal))
+        model.invoke.assert_called_once()
 
     def test_timeout_retains_cause_without_logging_message(self):
         root = Path(self.enterContext(TemporaryDirectory()))
@@ -51,22 +119,35 @@ class ReplayReportTests(unittest.TestCase):
                              query={"service_name": "order"}, payload=log_payload(row),
                              summary="超时", quality="observed", observations={"logs": [row]})
         original = json_bytes({"incident": incident().model_dump(mode="json"),
+                               "report_status": "fallback", "validation_issue": {"code": "foreign_evidence"},
                                "summary": "旧报告的假设", "tool_errors": []})
         path = source.folder / "report.json"
         path.write_bytes(original)
         model = Mock()
-        model.invoke.return_value = AIMessage(content=json.dumps(draft(record.evidence_id)))
+        model.invoke.return_value = AIMessage(content=json.dumps(draft("E1")))
         output = root / "replay"
         with patch.dict("os.environ", AGENT_REASONING_EFFORT=""):
             self.assertTrue(replay(source, output, model))
-        self.assertEqual(model.invoke.call_args.kwargs, {"reasoning_effort": "low"})
+        self.assertEqual(model.invoke.call_args.kwargs, {"reasoning_effort": "low", "response_format": {"type": "json_object"}})
         with patch.dict("os.environ", AGENT_REASONING_EFFORT="max"):
             self.assertTrue(replay(source, root / "manual", model, reasoning_effort="high"))
-        self.assertEqual(model.invoke.call_args.kwargs, {"reasoning_effort": "high"})
+        self.assertEqual(model.invoke.call_args.kwargs, {"reasoning_effort": "high", "response_format": {"type": "json_object"}})
         self.assertEqual(model.invoke.call_count, 2)
         system, message = model.invoke.call_args.args[0]
         self.assertEqual(system.content, REPORT_SYSTEM_PROMPT)
         self.assertNotIn("旧报告的假设", message.content)
+        self.assertNotIn(record.evidence_id, message.content)
+        context = json.loads(message.content)
+        self.assertEqual(context["evidence"][0]["evidence_id"], "E1")
+        self.assertEqual(context["request_facts"]["R1"]["evidence_ids"], ["E1"])
+        folder = output / source.investigation_id
+        self.assertEqual(json.loads((folder / "evidence_map.json").read_bytes()), {"E1": record.evidence_id})
+        self.assertIn(record.evidence_id, (folder / "report.md").read_text(encoding="utf8"))
         self.assertEqual(json.loads(message.content)["request_facts"]["R1"]["payment_timing"], "missing")
+        result = json.loads((folder / "result.json").read_bytes())
+        self.assertEqual(result["baseline"]["status"], "fallback")
+        self.assertEqual(result["baseline"]["validation_issue"]["code"], "foreign_evidence")
+        self.assertEqual(result["status"], "validated")
+        self.assertNotIn("foreign_evidence", message.content)
         self.assertEqual(path.read_bytes(), original)
         self.assertTrue((output / source.investigation_id / "report.md").is_file())

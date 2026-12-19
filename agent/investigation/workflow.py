@@ -7,7 +7,7 @@ from agent.investigation.graph import DEFAULT_BUDGET, SingleBudget, run_investig
 from agent.investigation.model import build_model
 from agent.investigation.multi_evidence import MAX_TOOL_ATTEMPTS
 from agent.investigation.multi_graph import run_multi_investigation
-from agent.investigation.reporting import save_report
+from agent.investigation.reporting import save_report, tools_unavailable
 from agent.schemas import IncidentCreate
 from agent.storage import EvidenceStore
 from agent.investigation.trajectory import InvestigationTrace
@@ -50,7 +50,7 @@ def complete_investigation(store: EvidenceStore, state: dict, workflow: str, *,
         return "failed", state["report_error"]
     if report["report_status"] == "fallback":
         return "failed", "report_validation_failed"
-    if state["tool_errors"] and not state["evidence"]:
+    if tools_unavailable(state["evidence"], state["tool_errors"]):
         return "failed", "tools_unavailable"
 
     tool_limit = MAX_TOOL_ATTEMPTS if workflow == "multi" else budget.tools

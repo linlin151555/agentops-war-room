@@ -72,4 +72,6 @@ class MultiInvestigationState(TypedDict):
     model_rounds: NotRequired[int]
     model_calls: NotRequired[int]
     report_draft: NotRequired[str]
+    evidence_map: NotRequired[dict[str, str]]
     report_error: NotRequired[str]
+    report_repair: NotRequired[dict]

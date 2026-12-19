@@ -7,6 +7,7 @@ from agent.config import MODEL_MAX_RETRIES
 DEADLINE_SECONDS = 180
 MAX_TOOLS = 7
 MAX_ROUNDS = 3
+MAX_REPORT_REPAIRS = 1
 
 
 def retry_budget(workflow: str) -> int:

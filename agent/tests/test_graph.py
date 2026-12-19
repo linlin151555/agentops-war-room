@@ -29,7 +29,7 @@ class GraphTests(unittest.IsolatedAsyncioTestCase):
         self.report_model = AsyncMock()
         self.report_model.ainvoke.side_effect = self.write_draft
 
-    async def write_draft(self, messages, *, reasoning_effort=None):
+    async def write_draft(self, messages, *, reasoning_effort=None, response_format=None):
         evidence = json.loads(messages[-1].content)["evidence"]
         return AIMessage(content=json.dumps(draft(*(item["evidence_id"] for item in evidence))))
 
@@ -42,6 +42,9 @@ class GraphTests(unittest.IsolatedAsyncioTestCase):
             trace = InvestigationTrace(self.store, "single", transport)
             _, state = await workflow.run_investigation(self.incident, trace=trace)
         self.report_model.ainvoke.assert_awaited_once()
+        context = json.loads(self.report_model.ainvoke.await_args.args[0][-1].content)
+        self.assertEqual([r["evidence_id"] for r in context["evidence"]], list(state["evidence_map"]))
+        self.assertTrue(set(state["evidence_map"].values()).issubset(state["evidence"]))
         return state
 
     async def test_mcp_rounds_reuse_connection_and_server_archives_each_query_once(self):

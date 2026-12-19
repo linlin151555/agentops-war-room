@@ -28,5 +28,7 @@ class InvestigationState(TypedDict):
     model_rounds: int
     tool_attempts: int
     report_draft: str
+    evidence_map: NotRequired[dict[str, str]]
     report_error: NotRequired[str]
+    report_repair: NotRequired[dict]
     model_calls: NotRequired[int]

@@ -42,6 +42,14 @@ def reasoning_options(role: str, override: str | None = None) -> dict[str, str]:
     return {"reasoning_effort": effort}
 
 
+def report_options(override: str | None = None, *, structured: bool = True) -> dict:
+    """仅向已适配的报告接口传递 JSON 模式，保留原始消息和用量。"""
+    options = reasoning_options("report", override)
+    if structured and MODEL_PROVIDER == "openai" and MODEL_NAME.lower() == "glm-5.4":
+        return {**options, "response_format": {"type": "json_object"}}
+    return options
+
+
 def build_model(*, timeout_seconds: float | None = None) -> BaseChatModel:
     """按照配置创建基础聊天模型。"""
 

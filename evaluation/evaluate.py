@@ -8,7 +8,7 @@ from pathlib import Path
 
 from agent.config import MODEL_MAX_RETRIES, MODEL_NAME, MODEL_PROVIDER, MODEL_TIMEOUT_SECONDS
 from agent.investigation.graph import DEFAULT_BUDGET
-from agent.investigation.budget import retry_budget
+from agent.investigation.budget import MAX_REPORT_REPAIRS, retry_budget
 from agent.investigation.service import DEADLINE_SECONDS
 from agent.investigation.workflow import complete_investigation, run_investigation
 from agent.schemas import IncidentCreate, now_utc
@@ -26,6 +26,7 @@ def limits(method):
     return {"tool_attempts": BUDGET.tools,
             **({"model_retries": retries} if retries else {}),
             "model_rounds": 0 if method == "rule" else BUDGET.rounds,
+            **({"report_repairs": MAX_REPORT_REPAIRS} if method != "rule" else {}),
             "report_calls": 0 if method == "rule" else 1,
             "seconds": DEADLINE_SECONDS}
 
@@ -113,10 +114,12 @@ async def batch(folder, incident, *, repeats, offset, rule_only, start, replay=N
                 row.update(result)
                 rounds = row["model_rounds"]
                 cap = row["limits"]
+                repairs = row.get("report_repairs", 0)
                 retries = row.get("model_retries", 0)
                 if (row["tool_attempts"] > cap["tool_attempts"] or rounds > cap["model_rounds"]
                         or not 0 <= retries <= cap.get("model_retries", 0)
-                        or not 0 <= row["model_calls"] - rounds - retries <= cap["report_calls"]):
+                        or not 0 <= repairs <= cap.get("report_repairs", 0)
+                        or not repairs <= row["model_calls"] - rounds - retries - repairs <= cap["report_calls"]):
                     row.update(status="failed", stop_reason="budget_violation")
             except Exception as exc:
                 row.update(status="failed", stop_reason="measurement_error",

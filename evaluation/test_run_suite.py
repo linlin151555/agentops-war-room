@@ -108,7 +108,7 @@ class SuiteTests(unittest.TestCase):
         new = self.root / "largerbudget"
         with contextlib.redirect_stdout(io.StringIO()) as preview:
             runner.suite(new, False, scope, self.run_dir.name)
-        self.assertIn("最多 8 次模型调用", preview.getvalue())
+        self.assertIn("最多 10 次模型调用", preview.getvalue())
         self.assertEqual(self.measure.await_count, 2)
 
     def test_pending_blocks_new_faults(self):

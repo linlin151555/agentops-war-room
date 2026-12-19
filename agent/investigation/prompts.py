@@ -4,6 +4,7 @@ import json
 
 from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 
+from agent.investigation.reporting import ReportDraft
 from agent.schemas import IncidentCreate
 
 
@@ -33,7 +34,7 @@ INVESTIGATION_SYSTEM_PROMPT = """\
 """
 
 
-REPORT_SYSTEM_PROMPT = """\
+REPORT_TEXT_PROMPT = """\
 根据本次事件和程序提供的证据，生成一份中文诊断报告草稿。
 只输出一个 JSON 对象，包含以下字段：
 
@@ -58,7 +59,7 @@ REPORT_SYSTEM_PROMPT = """\
 - 批量异常与单笔详情分开写。仅一条 Trace 显示解析失败时，摘要和假设都只能对该请求这样归因。
   其他请求即使状态码和耗时相似，也只记录共同症状。凡提到 Trace 细节的陈述都要在该条引用对应详情。
 
-每条事实和候选原因必须只引用程序提供的真实 evidence_id。
+每条事实和候选原因的 evidence_ids 只能填写本次 evidence 中出现的短编号，例如 ["E1", "E3"]。
 摘要、事实和假设都要严格遵守以下证据边界，每条判断的引用须能单独支持它。
 - Payment HTTP 200 仅说明接口返回 200。支付成功或失败须引用同请求的 payment_completed 业务终态。
   payment_terminal_status=unknown 时写支付终态未知。仍可用同请求的耗时诊断延迟，保留 Order 当时的 PAYMENT_UNKNOWN。
@@ -67,7 +68,7 @@ REPORT_SYSTEM_PROMPT = """\
 - sample_count=0 只表示没有有效样本。up=0 仅表示该次抓取失败，不能推断整个窗口停服。
   判断服务不可用时同条引用对应业务连接失败等证据。up=1 也不能证明交易成功。
 request_facts 按请求整理时间线，at 是 UTC 事件时间，payment_end_minus_timeout_ms 是下游结束相对上游超时的毫秒差，不是处理耗时。
-正文用 [R1] 这样的实际编号指代具体请求，程序将填入标识并补齐引用，evidence_ids 仍填写原始 ev_ 编号。不要手抄长 ID。
+正文用 [R1] 这样的实际编号指代具体请求，程序将填入标识并补齐引用，请求编号 R1 不能填入 evidence_ids，证据编号 E1 也不能代替正文中的请求编号。不要手抄长 ID。
 跨服务比较必须引用两侧证据。不同请求的耗时不可互用，conflict=true 不得配对。payment_timing=missing 时应说明缺少该请求的 Payment 耗时；仅凭另一笔慢请求不能判定延迟根因。
 likely_cause 至少给出一条有观测支持的假设。已见异常但不能定位原因时使用 insufficient_evidence，保留已知事实和具体缺口。
 没有支持原因的观测时 hypotheses 返回 []，不能仅凭空查询归因。只有 HTTP 错误码时不能推断具体失败环节。
@@ -77,6 +78,14 @@ likely_cause 至少给出一条有观测支持的假设。已见异常但不能�
 业务日志覆盖完整且上述证据均已核对时，Trace 候选仅展示部分本身不足以否决正常结论。已观察到的错误信号仍须核实。
 人工建议写成待执行的检查，避免声称已经执行了恢复操作。
 """
+
+
+REPORT_SYSTEM_PROMPT = REPORT_TEXT_PROMPT + (
+    "\n输出必须符合下列 JSON Schema，只返回报告对象，不要返回 Schema 或 Markdown。"
+    "所有层级都禁止添加额外字段。每条事实和假设至少引用一个有效证据编号。"
+    "没有证据支持的内容写入 missing_evidence，不要构造空引用的事实。\n"
+    + json.dumps(ReportDraft.model_json_schema(), ensure_ascii=False, separators=(",", ":"))
+)
 
 
 def build_investigation_messages(incident: IncidentCreate) -> list[BaseMessage]:

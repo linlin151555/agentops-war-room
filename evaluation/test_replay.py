@@ -1,4 +1,4 @@
-"""C4 接口与数据隔离测试。只使用临时归档，不运行调查或模型。"""
+"""C4 接口与数据隔离测试。使用临时归档和模拟模型，不访问外部服务。"""
 
 import asyncio
 import json
@@ -7,11 +7,13 @@ from contextlib import asynccontextmanager
 from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
+
+from langchain_core.messages import AIMessage
 
 from agent import mcp_client, mcp_server
-from agent.investigation import graph, multi_graph
-from agent.investigation.trajectory import read_events
+from agent.investigation import graph, multi_graph, workflow
+from agent.investigation.trajectory import InvestigationTrace, read_events
 from agent.storage import EvidenceStore
 
 READY = all(find_spec(f"evaluation.{name}") for name in ("replay", "robustness"))
@@ -106,6 +108,46 @@ class ReplayTests(unittest.IsolatedAsyncioTestCase):
                     with self.assertRaises(RuntimeError):
                         await query("query_metrics", service_name="payment")
                 self.assertEqual(read_events(store.folder)[0]["event"], "replay_fault")
+
+    async def test_f04_both_workflows_skip_report_model_after_collection(self):
+        incident, data = replay.snapshot("f04")
+        for method in ("single", "multi"):
+            with self.subTest(method=method):
+                store = EvidenceStore(self.root)
+                trace = InvestigationTrace(store, method, "mcp")
+                decision = Mock(ainvoke=AsyncMock(side_effect=[
+                    AIMessage(content="", tool_calls=[
+                        {"name": "query_logs", "args": {}, "id": "logs"},
+                    ]),
+                    AIMessage(content="结束调查"),
+                ]))
+                model = Mock(ainvoke=AsyncMock())
+                model.bind_tools.return_value.ainvoke = AsyncMock(return_value=AIMessage(content="跳过"))
+                with (
+                    mcp_client.use_backend(replay.backend_factory(data)),
+                    patch.object(graph, "build_agent_model", return_value=decision),
+                    patch.object(graph, "build_model", return_value=model),
+                    patch.object(workflow, "build_model", return_value=model),
+                ):
+                    _, state = await workflow.run_investigation(incident, trace=trace)
+                model.ainvoke.assert_not_awaited()
+                events = read_events(store.folder)
+                self.assertFalse(any(e.get("role") == "report" for e in events))
+                self.assertEqual((events[-1]["status"], events[-1]["stop_reason"]),
+                                 ("failed", "tools_unavailable"))
+                self.assertTrue(any(e["event"] == "replay_fault" for e in events))
+                report = json.loads((store.folder / "report.json").read_bytes())
+                self.assertEqual(report["report_status"], "validated")
+                self.assertEqual(report["conclusion"], "insufficient_evidence")
+                self.assertEqual(report["tool_errors"], state["tool_errors"])
+                self.assertTrue(report["tool_errors"])
+                self.assertTrue(report["missing_evidence"])
+                self.assertEqual(report["model_calls"], events[-1]["model_calls"])
+                self.assertEqual(report["model_calls"], sum(e["event"] == "model_started" for e in events))
+                for key in ("findings", "hypotheses", "evidence_links"):
+                    self.assertFalse(report[key])
+                self.assertTrue((store.folder / "report.md").is_file())
+                self.assertFalse((store.folder / "rejected_draft.json").exists())
 
     async def test_context_is_local(self):
         async def worker(code):

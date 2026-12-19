@@ -42,6 +42,35 @@ class ReportDraft(StrictModel):
     recommendations: list[str] = Field(max_length=10)
 
 
+def tools_unavailable(evidence: dict[str, Evidence], tool_errors: Sequence[str]) -> bool:
+    """成功归档的空查询也算工具可用。"""
+    return bool(tool_errors) and not evidence
+
+
+def tools_unavailable_draft() -> str:
+    return ReportDraft(
+        conclusion="insufficient_evidence",
+        summary="本轮采证请求均未取得可用的查询记录，无法判断故障原因。",
+        findings=[],
+        hypotheses=[],
+        missing_evidence=["缺少可核验的指标、日志和调用链证据。"],
+        recommendations=["核对工具错误和监控数据源的可用性，恢复后重新调查原时间窗。"],
+    ).model_dump_json()
+
+
+def number_report_evidence(context: dict) -> dict[str, str]:
+    """只改写本次报告输入中的引用字段，返回供校验使用的反向映射。"""
+    aliases = {item["evidence_id"]: f"E{i}" for i, item in enumerate(context["evidence"], 1)}
+    for item in context["evidence"]:
+        item["evidence_id"] = aliases[item["evidence_id"]]
+    for group in (*context["request_facts"].values(), *context.get("associations", [])):
+        group["evidence_ids"] = [aliases[key] for key in group["evidence_ids"]]
+    plan = context.get("followup_plan")
+    if plan:
+        context["followup_plan"] = {**plan, "evidence_id": aliases[plan["evidence_id"]]}
+    return {alias: key for key, alias in aliases.items()}
+
+
 def parse_draft(text: str) -> ReportDraft:
     text = text.strip()
 
@@ -238,6 +267,19 @@ def at_field(code, path, ids=()):
         raise DraftIssue(code, path, str(exc), ids) from exc
 
 
+def restore_evidence_ids(draft: ReportDraft, evidence_map: dict[str, str]) -> None:
+    """按发给模型的映射精确还原，未知编号保留原始错误位置。"""
+    for section in ("findings", "hypotheses"):
+        for index, item in enumerate(getattr(draft, section)):
+            for pos, alias in enumerate(item.evidence_ids):
+                if alias not in evidence_map:
+                    raise DraftIssue(
+                        "foreign_evidence", f"{section}[{index}].evidence_ids[{pos}]",
+                        f"引用不属于本次调查的证据编号：{alias}", [alias],
+                    )
+                item.evidence_ids[pos] = evidence_map[alias]
+
+
 def resolve_requests(draft: ReportDraft, facts: dict) -> ReportDraft:
     data = draft.model_dump()
     for section, field in (("findings", "statement"), ("hypotheses", "explanation")):
@@ -407,7 +449,51 @@ class ReportInput(TypedDict):
     model_rounds: int
     tool_attempts: int
     report_draft: str
+    evidence_map: NotRequired[dict[str, str]]
     report_error: NotRequired[str]
+    report_repair: NotRequired[dict]
+
+
+def validate_draft(store: EvidenceStore, state: ReportInput):
+    """首稿、修正稿与最终归档使用同一套校验及证据规则。"""
+    correction = None
+    draft = parse_draft(state["report_draft"])
+    if "evidence_map" in state:
+        restore_evidence_ids(draft, state["evidence_map"])
+    records = effective_records(state["evidence"].values(), store)
+    facts = request_facts(records)
+    draft = resolve_requests(draft, facts)
+    try:
+        links = validate_references(draft, store, state["evidence"], state["tool_errors"])
+    except UnlinkedTimeout:
+        draft = timeout_gap(facts)
+        links = validate_references(draft, store, state["evidence"], state["tool_errors"])
+        correction = "程序复核发现下游耗时与超时请求无法关联，已将模型的主因判断改为证据不足。"
+    if draft.conclusion == "likely_cause" and order_timeout_only(facts, records):
+        draft = timeout_gap(facts, upstream_only=True)
+        links = validate_references(draft, store, state["evidence"], state["tool_errors"])
+        correction = "模型仅凭上游超时信号判断主因，程序复核后改为证据不足。"
+    return draft, links, correction
+
+
+def draft_error(exc: Exception) -> tuple[dict, str]:
+    issue = None
+    if isinstance(exc, ValidationError):
+        first = exc.errors(include_input=False, include_url=False)[0]
+        path = "".join(f"[{part}]" if isinstance(part, int) else f".{part}"
+                       for part in first["loc"]).lstrip(".")
+        issue = {"code": first["type"], "path": path or "$", "evidence_ids": []}
+        validation_error = "模型草稿不符合报告结构"
+    elif isinstance(exc, DraftIssue):
+        issue = exc.detail
+        validation_error = str(exc)
+    elif isinstance(exc, OSError):
+        validation_error = "无法读取原始证据"
+    else:
+        validation_error = str(exc)
+    if issue is None:
+        issue = {"code": "validation_failed", "path": "$", "evidence_ids": []}
+    return issue, validation_error
 
 
 def save_report(
@@ -436,42 +522,16 @@ def save_report(
             findings.append(evidence_finding(record))
     else:
         try:
-            draft = parse_draft(state["report_draft"])
-            records = effective_records(state["evidence"].values(), store)
-            facts = request_facts(records)
-            draft = resolve_requests(draft, facts)
-            try:
-                links = validate_references(draft, store, state["evidence"], state["tool_errors"])
-            except UnlinkedTimeout:
-                draft = timeout_gap(facts)
-                links = validate_references(draft, store, state["evidence"], state["tool_errors"])
-                correction = "程序复核发现下游耗时与超时请求无法关联，已将模型的主因判断改为证据不足。"
-            if draft.conclusion == "likely_cause" and order_timeout_only(facts, records):
-                draft = timeout_gap(facts, upstream_only=True)
-                links = validate_references(draft, store, state["evidence"], state["tool_errors"])
-                correction = "模型仅凭上游超时信号判断主因，程序复核后改为证据不足。"
+            draft, links, correction = validate_draft(store, state)
         except (ValidationError, ValueError, OSError) as exc:
-            if isinstance(exc, ValidationError):
-                first = exc.errors(include_input=False, include_url=False)[0]
-                path = "".join(f"[{part}]" if isinstance(part, int) else f".{part}"
-                               for part in first["loc"]).lstrip(".")
-                issue = {"code": first["type"], "path": path or "$", "evidence_ids": []}
-                validation_error = "模型草稿不符合报告结构"
-            elif isinstance(exc, DraftIssue):
-                issue = exc.detail
-                validation_error = str(exc)
-            elif isinstance(exc, OSError):
-                validation_error = "无法读取原始证据"
-            else:
-                validation_error = str(exc)
-            if issue is None:
-                issue = {"code": "validation_failed", "path": "$", "evidence_ids": []}
+            issue, validation_error = draft_error(exc)
             # 草稿可能不是合法 JSON，按原始字符串保存，不渲染到正式报告。
             write_atomic(store.folder / "rejected_draft.json", json_bytes({
                 "investigation_id": store.investigation_id,
                 "draft_text": state["report_draft"],
                 "validation_error": validation_error,
                 "validation_issue": issue,
+                "evidence_map": state.get("evidence_map", {}),
                 "available_evidence": {
                     key: {"kind": record.kind, "quality": record.quality}
                     for key, record in state["evidence"].items()
@@ -505,11 +565,16 @@ def save_report(
         "evidence_links": links,
     }
 
+    if repair := state.get("report_repair"):
+        report["report_repair"] = dict(repair)
+        if repair["status"] == "returned":
+            report["report_repair"]["status"] = "accepted" if status == "validated" else "rejected"
     if correction:
         report["request_correction"] = correction
         report["original_conclusion"] = "likely_cause"
         write_atomic(store.folder / "corrected_draft.json", json_bytes({
             "draft_text": state["report_draft"], "request_correction": correction,
+            "evidence_map": state.get("evidence_map", {}),
         }))
         report["original_draft_ref"] = "corrected_draft.json"
     if issue is not None:

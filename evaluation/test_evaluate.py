@@ -115,7 +115,7 @@ class EvaluationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(evaluate.limits("rule"), dict(tool_attempts=7, model_rounds=0, report_calls=0, seconds=180))
         for method, tools, rounds in (("single", 7, 3), ("multi", 7, 3)):
             self.assertEqual(evaluate.limits(method), {
-                "tool_attempts": tools, "model_rounds": rounds, "report_calls": 1, "seconds": 180,
+                "tool_attempts": tools, "model_rounds": rounds, "report_calls": 1, "report_repairs": 1, "seconds": 180,
             })
 
     async def test_single_limits(self):
@@ -171,6 +171,19 @@ class EvaluationTests(unittest.IsolatedAsyncioTestCase):
             retries = 1 if method == "single" else 2
             return dict(status="completed", model_calls=4 + retries, model_rounds=3,
                         model_retries=retries, tool_attempts=7)
+
+        with patch.object(evaluate, "measure", run):
+            await evaluate.batch(self.root, self.event, repeats=1, offset=0, rule_only=False,
+                                 start=True, selected=["01-single", "01-multi"])
+        folder = self.root / "comparison"
+        self.assertEqual(json.loads((folder / "01-single.json").read_bytes())["status"], "completed")
+        self.assertEqual(json.loads((folder / "01-multi.json").read_bytes())["stop_reason"], "budget_violation")
+
+    async def test_report_repair_has_one_separate_call(self):
+        async def run(event, method, *, execute):
+            repairs = 1 if method == "single" else 2
+            return dict(status="completed", model_calls=4 + repairs, model_rounds=3,
+                        report_repairs=repairs, tool_attempts=7)
 
         with patch.object(evaluate, "measure", run):
             await evaluate.batch(self.root, self.event, repeats=1, offset=0, rule_only=False,
