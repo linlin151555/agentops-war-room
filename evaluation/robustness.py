@@ -16,7 +16,7 @@ from evaluation.replay import ALIASES, VARIANTS, backend_factory, snapshot
 OUTPUT = PROJECT_ROOT / "artifacts" / "evaluation" / "replay"
 
 
-async def run(code, batch_id, *, start=False, offset=0):
+async def run(code, batch_id, *, start=False, offset=0, selected=None):
     code = ALIASES.get(code, code)
     incident, data = snapshot(code)
     folder = OUTPUT / batch_id / code
@@ -40,7 +40,7 @@ async def run(code, batch_id, *, start=False, offset=0):
     # 实验编号、开关与快照均只供调度和模拟后端使用。
     with use_backend(backend_factory(data)):
         return await batch(folder, incident, repeats=1, offset=offset, rule_only=False,
-                           start=start, replay=meta)
+                           start=start, replay=meta, selected=selected)
 
 
 def main():

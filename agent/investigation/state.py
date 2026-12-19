@@ -22,6 +22,7 @@ class InvestigationState(TypedDict):
     incident: IncidentCreate
     messages: Annotated[list[BaseMessage], add_messages]
     evidence: dict[str, Evidence]
+    successful_queries: NotRequired[dict[str, str]]
     known_traces: dict[str, str]
     tool_errors: list[str]
     model_rounds: int

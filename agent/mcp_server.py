@@ -2,20 +2,22 @@
 
 import math
 import os
-import re
 from datetime import datetime
 from pathlib import Path
 from threading import Lock
 from typing import Annotated, Literal
 from pydantic import Field
+from collections import Counter
 
 from mcp.server import MCPServer
 
-from agent.investigation.projection import LOG_FIELDS, MAX_TRACE_CANDIDATES, SPAN_FIELDS, model_evidence
+from agent.investigation.projection import LOG_FIELDS, model_evidence, project_span, trace_details
 from agent.schemas import BUSINESS_EVENTS, MAX_LOG_ROWS, Evidence, ServiceName, validate_log_query
 from agent.storage import ROOT, EvidenceStore
 from app.observability.queries import EvidenceClient, log_rows, trace_spans, window
+from agent.investigation.selection import failure_kind, normalize_trace_id, trace_summary
 
+MAX_LOG_SAMPLES = 12
 
 MetricName = Literal[
     "up", "requests", "errors", "latency_p95",
@@ -24,13 +26,6 @@ MetricName = Literal[
 
 def pick(row: dict, fields: tuple[str, ...]) -> dict:
     return {field: row[field] for field in fields if field in row}
-
-
-def normalize_trace_id(value: object) -> str | None:
-    if isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{1,32}", value):
-        if int(value, 16) != 0:
-            return value.lower().zfill(32)
-    return None
 
 
 def summarize_metrics(payload: dict) -> dict:
@@ -50,6 +45,108 @@ def summarize_metrics(payload: dict) -> dict:
     return result
 
 
+def select_log_samples(logs: list[dict]) -> list[dict]:
+    """在固定展示数量内，优先保留异常请求和正常交易对照。"""
+
+    # 1. 日志没有超过展示数量时，直接全部返回。
+    if len(logs) <= MAX_LOG_SAMPLES:
+        return logs
+
+    # 2. 保存不同类型日志的原始行号。
+    errors, successes, responses, ordinary = [], [], [], []
+    kinds = {}
+
+    for i, row in enumerate(logs):
+        kind = failure_kind(row)
+
+        if kind:
+            errors.append(i)
+            kinds[i] = kind
+
+        elif (
+            row.get("order_status") == "PAID"
+            or row.get("payment_status") == "SUCCEEDED"
+        ):
+            successes.append(i)
+
+        elif str(row.get("status_code")) == "201":
+            responses.append(i)
+
+        elif str(row.get("status_code")) == "200":
+            ordinary.append(i)
+
+    # 3. 保留一笔成功交易及其对应的 HTTP 201。
+    chosen = []
+
+    if successes:
+        chosen.append(successes[0])
+
+        rid = logs[successes[0]].get("request_id")
+
+        match = next(
+            (
+                i for i in responses
+                if rid and logs[i].get("request_id") == rid
+            ),
+            None,
+        )
+
+        if match is not None:
+            chosen.append(match)
+
+    elif responses or ordinary:
+        chosen.append((responses or ordinary)[0])
+
+    # 4. 有请求 ID 的异常优先。
+    # 同等条件下，业务异常优先于 HTTP 错误。
+    errors.sort(
+        key=lambda i: (
+            not logs[i].get("request_id"),
+            kinds[i].startswith("http_"),
+        )
+    )
+
+    seen_kinds, seen_ids = set(), set()
+
+    # 5. 优先覆盖不同异常类型和不同请求。
+    for i in errors:
+        rid = logs[i].get("request_id")
+
+        if kinds[i] not in seen_kinds and rid and rid not in seen_ids:
+            chosen.append(i)
+            seen_kinds.add(kinds[i])
+            seen_ids.add(rid)
+
+    # 6. 继续覆盖尚未展示的失败请求。
+    for i in errors:
+        rid = logs[i].get("request_id")
+
+        if rid and rid not in seen_ids:
+            chosen.append(i)
+            seen_ids.add(rid)
+
+    # 7. 补充尚未展示的异常类型。
+    for i in errors:
+        if kinds[i] not in seen_kinds:
+            chosen.append(i)
+            seen_kinds.add(kinds[i])
+
+    # 8. 按优先级补足剩余展示位置。
+    ranked = (
+        chosen
+        + errors
+        + successes
+        + responses
+        + list(range(len(logs)))
+    )
+
+    # 9. 按原始行号去重，最多取 12 条。
+    indices = list(dict.fromkeys(ranked))[:MAX_LOG_SAMPLES]
+
+    # 10. 按时间顺序返回最终样本。
+    return [logs[i] for i in sorted(indices)]
+
+
 def build_server(
     store: EvidenceStore,
     start: str | datetime,
@@ -65,6 +162,7 @@ def build_server(
     archive_lock = Lock()
 
     known_traces: dict[str, ServiceName] = {}
+    failed_ids: set[str] = set()
     start_ns = int(start.timestamp() * 1_000_000_000)
     end_ns = int(end.timestamp() * 1_000_000_000)
 
@@ -87,6 +185,13 @@ def build_server(
             )
 
             visible = model_evidence(evidence)["observations"]
+
+            # 记录已经展示的异常日志所关联的 Trace ID。
+            for row in visible.get("logs", []):
+                if row.get("trace_id") and failure_kind(row):
+                    failed_ids.add(row["trace_id"])
+
+            # 保留原来的 Trace 访问范围控制。
             for row in visible.get("logs", []) + visible.get("traces", []):
                 if row.get("trace_id"):
                     known_traces.setdefault(row["trace_id"], service)
@@ -124,6 +229,7 @@ def build_server(
         """查询本次调查窗口内的业务日志。"""
         validate_log_query(event, limit)
 
+        # 1. 查询 Loki 原始日志。
         with client_factory() as client:
             payload = client.query_logs(
                 service_name, start, end,
@@ -133,6 +239,7 @@ def build_server(
                 limit=limit,
             )
 
+        # 2. 解析并过滤业务日志。
         rows = log_rows(payload)
         logs = []
 
@@ -144,8 +251,27 @@ def build_server(
             item["trace_id"] = normalize_trace_id(item.get("trace_id"))
             logs.append(item)
 
-        shown = logs[:12]
+        # 3. 在截取日志之前，统计全部匹配的业务事件。
+        event_counts = Counter(
+            item["event"] for item in logs
+        )
 
+        # 4. 统计所有具有 HTTP 状态码的日志。
+        status_code_counts = Counter(
+            str(item["status_code"]) for item in logs
+            if item.get("status_code") is not None
+        )
+
+        # 5. 判断 Loki 查询结果是否可能被上限截断。
+        upstream_may_be_truncated = len(rows) >= limit
+
+        # 6. 优先选择异常请求，并保留正常交易对照。
+        shown = select_log_samples(logs)
+
+        # 7. 判断是否存在未展示的日志明细。
+        display_truncated = len(logs) > len(shown)
+
+        # 8. 保存原始响应和整理后的证据。
         return save_evidence(
             source="loki",
             kind="logs",
@@ -161,7 +287,14 @@ def build_server(
             observations={
                 "logs": shown,
                 "matched_rows": len(logs),
-                "possibly_truncated": len(logs) > len(shown) or len(rows) >= limit,
+                "returned_rows": len(rows),
+                "event_counts": dict(event_counts),
+                "status_code_counts": dict(status_code_counts),
+                "upstream_may_be_truncated": upstream_may_be_truncated,
+                "display_truncated": display_truncated,
+                "possibly_truncated": (
+                    upstream_may_be_truncated or display_truncated
+                ),
             },
             observed=bool(logs),
         )
@@ -169,31 +302,37 @@ def build_server(
     @server.tool(structured_output=True)
     def search_traces(service_name: ServiceName) -> Evidence:
         """搜索本次调查窗口内的 Trace，返回候选编号。"""
+
+        # 1. 查询 Tempo 原始响应。
         with client_factory() as client:
-            payload = client.search_traces(service_name, start, end)
+            payload = client.search_traces(
+                service_name,
+                start,
+                end,
+            )
 
-        traces = []
+        # 2. 获取当前调查已经发现的异常 Trace ID。
+        with archive_lock:
+            linked = failed_ids.copy()
 
-        for row in payload.get("traces", []):
-            trace_id = normalize_trace_id(row.get("traceID"))
-            if trace_id is None:
-                continue
+        # 3. 整理、排序并选择候选。
+        observations = trace_summary(
+            payload,
+            service_name,
+            linked,
+        )
 
-            item = pick(row, ("rootServiceName", "rootTraceName", "durationMs"))
-            traces.append({"trace_id": trace_id, **item})
-
+        # 4. 保存原始响应和整理后的证据。
         return save_evidence(
             source="tempo",
             kind="trace_search",
             service=service_name,
-            query={"service_name": service_name},
-            payload=payload,
-            observations={
-                "traces": traces[:MAX_TRACE_CANDIDATES],
-                "candidate_count": len(traces),
-                "possibly_truncated": len(traces) > MAX_TRACE_CANDIDATES,
+            query={
+                "service_name": service_name,
             },
-            observed=bool(traces),
+            payload=payload,
+            observations=observations,
+            observed=bool(observations["traces"]),
         )
     
     @server.tool(structured_output=True)
@@ -227,7 +366,7 @@ def build_server(
                 continue
 
             spans.append({
-                **pick(row, SPAN_FIELDS),
+                **project_span(row),
                 "duration_ms": (finished - started) / 1_000_000,
             })
 
@@ -240,11 +379,7 @@ def build_server(
             service=service,
             query={"trace_id": trace_id},
             payload=payload,
-            observations={
-                "spans": spans[:20],
-                "span_count": len(spans),
-                "possibly_truncated": len(spans) > 20,
-            },
+            observations=trace_details(spans),
             observed=True,
         )
 

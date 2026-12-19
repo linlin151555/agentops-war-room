@@ -94,7 +94,7 @@ $sample = Get-Content -Raw -Encoding UTF8 'artifacts/evaluation/week04/window_�
 & .\venv\Scripts\python.exe -m agent.scripts.compare_workflows --case $sample.case --service $sample.service_name --start $sample.window.start --end $sample.window.end --symptom $sample.symptom
 ```
 
-两轮共用同一事件、MCP、模型配置和 180 秒调查时限，各自产生一个调查 ID。场景名称仅写入验收记录。当前单 Agent 最多尝试 8 次工具、调用 4 次采证模型，多 Agent 分别为 5 次和 2 次，两边另各有一次报告模型调用。记录包含这些预算差异，比较结果时也要考虑这一点。
+两轮共用同一事件、MCP、模型配置和 180 秒调查时限，各自产生一个调查 ID。场景名称仅写入验收记录。单 Agent 和多 Agent 各自最多尝试 7 次工具、调用 3 次采证模型，另有 1 次报告模型调用。多 Agent 的所有分支共享这份额度。
 
 打开终端打印的 `artifacts/evaluation/week05/comparison_*.json`。每轮包含报告状态、工具和模型调用次数、Token 用量、耗时、通过程序校验的去重引用数和证据缺口。SDK 缺少用量时显示 `null`。某轮失败或超时时仍记录实际进度，并继续另一轮。任一轮未完成或报告未通过校验时，命令返回非零退出码。
 

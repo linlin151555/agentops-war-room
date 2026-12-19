@@ -1,10 +1,10 @@
 """执行单 Agent 的调查循环。"""
 
 import asyncio
+import json
 import logging
 import math
 import os
-import re
 from inspect import signature
 from dataclasses import dataclass
 
@@ -13,20 +13,21 @@ from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from langgraph.graph import END, START, StateGraph
 from mcp import Client, MCPError
 
+from agent.investigation.budget import MAX_ROUNDS, MAX_TOOLS
+from agent.investigation.request_facts import request_facts
 from agent.investigation.model import TOOL_REGISTRY, build_agent_model, build_model
 from agent.investigation.prompts import REPORT_SYSTEM_PROMPT, build_investigation_messages
-from agent.investigation.projection import LOG_FIELDS, MAX_TRACE_CANDIDATES, SPAN_FIELDS, model_evidence, model_json
-from agent.investigation.reporting import save_report
-from agent.schemas import BUSINESS_EVENTS, Evidence, IncidentCreate, now_utc
+from agent.investigation.projection import LOG_FIELDS, model_evidence, model_json, project_span, trace_details
+from agent.investigation.reporting import at_log_limit, effective_records, log_scope, save_report
+from agent.schemas import BUSINESS_EVENTS, MAX_LOG_ROWS, Evidence, IncidentCreate, now_utc
 from agent.investigation.state import InvestigationProgress, InvestigationState
 from agent.storage import EvidenceStore
 from app.observability.queries import log_rows, trace_spans
 from agent.mcp_client import call_evidence, open_mcp_client
 from agent.investigation.trajectory import InvestigationTrace, append_event, invoke_model, trace_call
+from agent.investigation.selection import ERROR_EVENTS, failure_kind, normalize_trace_id, trace_summary
 
 
-MAX_ROUNDS = 4
-MAX_TOOLS = 8
 @dataclass(frozen=True)
 class SingleBudget:
     tools: int = MAX_TOOLS
@@ -53,14 +54,13 @@ def pick(row, fields):
     return {key: row[key] for key in fields if key in row}
 
 
-def normalize_trace_id(value):
-    if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{1,32}", value):
-        if int(value, 16):
-            return value.zfill(32)
-    return None
-
-
-def project_result(name, payload):
+def project_result(
+    name,
+    payload,
+    service="order",
+    failed_ids=(),
+    log_limit=50,
+):
     """返回简要观测数据，以及查询是否查到了可用数据。"""
 
     if name == "query_metrics":
@@ -77,39 +77,45 @@ def project_result(name, payload):
         return stats, bool(numbers)
 
     if name == "query_logs":
+        raw = log_rows(payload)
         rows = [
             pick(row, LOG_FIELDS)
-            for row in log_rows(payload)
+            for row in raw
             if row.get("event") in BUSINESS_EVENTS
             and row.get("path") != "/lab/faults"
         ]
         return {
             "logs": rows[:12], "matched_rows": len(rows),
-            "possibly_truncated": len(rows) > 12,
+            "returned_rows": len(raw),
+            "upstream_may_be_truncated": len(raw) >= log_limit,
+            "display_truncated": len(rows) > 12,
+            "possibly_truncated": len(rows) > 12 or len(raw) >= log_limit,
         }, bool(rows)
 
     if name == "search_traces":
-        rows = []
-        for row in payload.get("traces", []):
-            trace_id = normalize_trace_id(row.get("traceID"))
-            if trace_id:
-                rows.append({
-                    "trace_id": trace_id,
-                    "duration_ms": row.get("durationMs"),
-                })
-        return {
-            "traces": rows[:MAX_TRACE_CANDIDATES], "candidate_count": len(rows),
-            "possibly_truncated": len(rows) > MAX_TRACE_CANDIDATES,
-        }, bool(rows)
+        summary = trace_summary(
+            payload,
+            service,
+            failed_ids,
+        )
 
-    spans = [pick(row, SPAN_FIELDS) for row in trace_spans(payload)]
-    return {
-        "spans": spans[:20], "span_count": len(spans),
-        "possibly_truncated": len(spans) > 20,
-    }, bool(spans)
+        # 保持原有本地工具路径的字段命名。
+        for row in summary["traces"]:
+            row["duration_ms"] = row.pop("durationMs")
+
+        return summary, bool(summary["traces"])
+
+    spans = [project_span(row) for row in trace_spans(payload)]
+    return trace_details(spans), bool(spans)
 
 
-def run_tool(call, incident, known_traces, store):
+def run_tool(
+    call,
+    incident,
+    known_traces,
+    store,
+    previous=(),
+):
     name = call["name"]
     if name not in TOOL_REGISTRY:
         raise ValueError("未知工具")
@@ -132,7 +138,29 @@ def run_tool(call, incident, known_traces, store):
     signature(tool).bind(**args)
     payload = tool(**args)
 
-    observations, observed = project_result(name, payload)
+    failed_ids = set()
+
+    if name == "search_traces":
+        for record in previous:
+
+            if record.kind == "logs":
+                visible = model_evidence(record)["observations"]
+
+                for row in visible.get("logs", []):
+                    tid = normalize_trace_id(
+                        row.get("trace_id")
+                    )
+
+                    if tid and failure_kind(row):
+                        failed_ids.add(tid)
+
+    observations, observed = project_result(
+        name,
+        payload,
+        service,
+        failed_ids,
+        log_limit=args.get("limit", 50),
+    )
     source, kind = TOOL_TYPES[name]
     record = store.save(
         source=source,
@@ -185,6 +213,68 @@ async def run_mcp_tool(
     )
 
 
+def query_key(call: dict, incident: IncidentCreate) -> str:
+    """按工具实际使用的窗口和默认参数比较，不改写模型的原始请求。"""
+    name = call["name"]
+    args = dict(call["args"])
+    if name == "get_trace":
+        tid = normalize_trace_id(args.get("trace_id"))
+        if tid:
+            args["trace_id"] = tid
+    else:
+        args.pop("start", None)
+        args.pop("end", None)
+        args.setdefault("service_name", incident.service_name)
+        if name == "query_metrics":
+            args.setdefault("metric", "up")
+        elif name == "query_logs":
+            args.setdefault("limit", 50)
+            for field in ("request_id", "trace_id", "event"):
+                args.setdefault(field, None)
+    return json.dumps(
+        [name, incident.start.isoformat(), incident.end.isoformat(), args],
+        sort_keys=True, ensure_ascii=False,
+    )
+
+
+def log_expansion(state: InvestigationState) -> dict | None:
+    """只扩大整窗业务查询，已有异常或已尝试最大上限时不重复补查。"""
+    records = list(state["evidence"].values())
+    for record in records:
+        obs = record.observations
+        if record.kind == "logs" and (
+            any(failure_kind(row) for row in obs.get("logs", []))
+            or any(obs.get("event_counts", {}).get(e) for e in ERROR_EVENTS)
+            or any(n and str(code) not in ("200", "201")
+                   for code, n in obs.get("status_code_counts", {}).items())
+        ):
+            return None
+        if record.kind == "metrics" and (
+            (record.query.get("metric", "up") == "up" and obs.get("minimum") == 0)
+            or (record.query.get("metric") == "errors" and obs.get("maximum", 0) > 0)
+        ):
+            return None
+        if any(s.get("error_type") or s.get("status_code") == "STATUS_CODE_ERROR"
+               or s.get("http_status_code", 0) >= 500 for s in obs.get("spans", [])):
+            return None
+        if any(t.get("has_error") for t in obs.get("traces", [])):
+            return None
+
+    for old in records:
+        if not at_log_limit(old) or any(old.query.get(k) for k in ("request_id", "trace_id", "event")):
+            continue
+        if any(r.kind == "logs" and log_scope(r) == log_scope(old)
+               and r.query.get("limit", 50) >= MAX_LOG_ROWS for r in records):
+            continue
+        call = {"name": "query_logs", "id": f"expand_{old.evidence_id}",
+                "args": {"service_name": old.service_names[0], "limit": MAX_LOG_ROWS}}
+        key = query_key(call, state["incident"])
+        if not any(query_key(c, state["incident"]) == key for m in state["messages"]
+                   for c in getattr(m, "tool_calls", [])):
+            return call
+    return None
+
+
 def record_tool_event(store, transport, call, result):
     event = {
         "timestamp": now_utc().isoformat(),
@@ -226,15 +316,37 @@ def build_graph(
         }
 
     async def execute_tools(state: InvestigationState):
+        return await execute_calls(state, state["messages"][-1].tool_calls, "tools")
+
+    async def execute_calls(state: InvestigationState, calls, node):
         evidence = state["evidence"].copy()
+        successful = state.get("successful_queries", {}).copy()
         known = state["known_traces"].copy()
         errors = state["tool_errors"].copy()
         attempts = state["tool_attempts"]
         messages = []
 
-        for call in state["messages"][-1].tool_calls:
+        for call in calls:
             name = call["name"]
-            if attempts >= budget.tools:
+            key = query_key(call, state["incident"])
+            if key in successful:
+                record = evidence[successful[key]]
+                result = {
+                    "reused": True,
+                    "evidence_id": record.evidence_id,
+                    "quality": record.quality,
+                    "hint": "相同查询已成功，沿用之前的证据。请按缺口更换过滤条件或工具，证据足够时结束采证。",
+                }
+                fields = dict(tool_name=name, tool_call_id=call["id"], evidence_id=record.evidence_id,
+                              node="tools", expert="single", quality=record.quality)
+                if trace is not None:
+                    trace.emit("tool_reused", **fields)
+                else:
+                    append_event(store, {
+                        "timestamp": now_utc().isoformat(), "investigation_id": store.investigation_id,
+                        "transport": transport, "event": "tool_reused", **fields,
+                    })
+            elif attempts >= budget.tools:
                 result = {"error": "tool_budget_exhausted"}
                 errors.append(f"{name}: tool_budget_exhausted")
             else:
@@ -242,12 +354,17 @@ def build_graph(
                 progress.tool_attempts = attempts
                 try:
                     with trace_call(
-                        trace, "tool", node="tools", expert="single",
+                        trace, "tool", node=node, expert="single",
                         tool_name=name, tool_call_id=call["id"],
                     ) as event:
                         if mcp_client is None:
                             record = await asyncio.to_thread(
-                                run_tool, call, state["incident"], known, store
+                                run_tool,
+                                call,
+                                state["incident"],
+                                known,
+                                store,
+                                tuple(evidence.values()),
                             )
                         else:
                             record = await run_mcp_tool(
@@ -255,6 +372,7 @@ def build_graph(
                             )
                         evidence[record.evidence_id] = record
                         result = model_evidence(record)
+                        successful[key] = record.evidence_id
                         event.update(
                             status=record.quality,
                             evidence_id=record.evidence_id, raw_ref=record.raw_ref,
@@ -266,23 +384,39 @@ def build_graph(
                 if trace is None:
                     record_tool_event(store, transport, call, result)
 
-            messages.append(ToolMessage(
-                content=model_json(result),
-                tool_call_id=call["id"],
-            ))
+            if node == "tools":
+                messages.append(ToolMessage(
+                    content=model_json(result),
+                    tool_call_id=call["id"],
+                ))
 
         return {
             "messages": messages,
             "evidence": evidence,
+            "successful_queries": successful,
             "known_traces": known,
             "tool_errors": errors,
             "tool_attempts": attempts,
         }
 
+    async def expand_logs(state: InvestigationState):
+        update = {}
+        while state["tool_attempts"] < budget.tools:
+            call = log_expansion(state)
+            if not call:
+                break
+            update = await execute_calls(state, [call], "expand_logs")
+            if len(update["tool_errors"]) > len(state["tool_errors"]):
+                break
+            state = {**state, **update}
+        return update
+
     async def finish(state: InvestigationState):
+        records = effective_records(state["evidence"].values(), store)
         context = {
             "incident": state["incident"].model_dump(mode="json"),
-            "evidence": [model_evidence(item) for item in state["evidence"].values()],
+            "evidence": [model_evidence(item) for item in records],
+            "request_facts": request_facts(records),
             "tool_errors": state["tool_errors"],
         }
         try:
@@ -296,21 +430,23 @@ def build_graph(
         return {"report_draft": reply.text}
 
     def after_decide(state: InvestigationState):
-        return "tools" if state["messages"][-1].tool_calls else "finish"
+        return "tools" if state["messages"][-1].tool_calls else "expand_logs"
 
     def after_tools(state: InvestigationState):
         if state["model_rounds"] >= budget.rounds or state["tool_attempts"] >= budget.tools:
-            return "finish"
+            return "expand_logs"
         return "decide"
 
     graph = StateGraph(InvestigationState)
     graph.add_node("decide", decide)
     graph.add_node("tools", execute_tools)
+    graph.add_node("expand_logs", expand_logs)
     graph.add_node("finish", finish)
 
     graph.add_edge(START, "decide")
-    graph.add_conditional_edges("decide", after_decide, ["tools", "finish"])
-    graph.add_conditional_edges("tools", after_tools, ["decide", "finish"])
+    graph.add_conditional_edges("decide", after_decide, ["tools", "expand_logs"])
+    graph.add_conditional_edges("tools", after_tools, ["decide", "expand_logs"])
+    graph.add_edge("expand_logs", "finish")
     graph.add_edge("finish", END)
 
     return graph.compile()

@@ -146,8 +146,15 @@ def collect(folders):
                     and plan["replay"]["data_sha256"] == digest(snapshot["data"]), "回放快照不符")
         settings.add(digest([plan["model"], plan["limits"]]))
         require(len(settings) == 1, "不同预算或模型请分开汇总")
+        selected = plan.get("selected")
+        if "selected" in plan:
+            allowed = {f"{i:02d}-{m}" for i in range(1, plan["repeats"] + 1) for m in METHODS}
+            require(isinstance(selected, list) and selected and all(k in allowed for k in selected)
+                    and len(set(selected)) == len(selected), "选测范围无效")
         for trial in range(1, plan["repeats"] + 1):
             for method in METHODS:
+                if selected is not None and f"{trial:02d}-{method}" not in selected:
+                    continue
                 path = root / f"{trial:02d}-{method}.json"
                 row = read(path) if path.is_file() else {"status": "missing"}
                 if path.is_file():

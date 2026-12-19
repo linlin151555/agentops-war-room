@@ -7,8 +7,8 @@ from hashlib import sha256
 from pathlib import Path
 
 from agent.config import MODEL_MAX_RETRIES, MODEL_NAME, MODEL_PROVIDER, MODEL_TIMEOUT_SECONDS
-from agent.investigation.graph import SingleBudget
-from agent.investigation.multi_evidence import MAX_TOOL_ATTEMPTS
+from agent.investigation.graph import DEFAULT_BUDGET
+from agent.investigation.budget import retry_budget
 from agent.investigation.service import DEADLINE_SECONDS
 from agent.investigation.workflow import complete_investigation, run_investigation
 from agent.schemas import IncidentCreate, now_utc
@@ -17,25 +17,28 @@ from agent.storage import json_bytes, write_atomic
 from evaluation.baseline import WAIT_MS, run_rule
 
 
-BUDGET = SingleBudget(tools=MAX_TOOL_ATTEMPTS, rounds=2)
+BUDGET = DEFAULT_BUDGET
 METHODS = ("rule", "single", "multi")
 
 
 def limits(method):
+    retries = retry_budget(method)
     return {"tool_attempts": BUDGET.tools,
+            **({"model_retries": retries} if retries else {}),
             "model_rounds": 0 if method == "rule" else BUDGET.rounds,
             "report_calls": 0 if method == "rule" else 1,
             "seconds": DEADLINE_SECONDS}
 
 
 async def execute(incident, trace):
+    budget = BUDGET
     if trace.workflow == "rule":
-        state = await run_rule(incident, trace, BUDGET.tools)
+        state = await run_rule(incident, trace, budget.tools)
     else:
         _, state = await run_investigation(
-            incident, persist_report=False, trace=trace, budget=BUDGET,
+            incident, persist_report=False, trace=trace, budget=budget,
         )
-    return complete_investigation(trace.store, state, trace.workflow, budget=BUDGET)
+    return complete_investigation(trace.store, state, trace.workflow, budget=budget)
 
 
 def read_window(folder):
@@ -56,7 +59,7 @@ def read_window(folder):
     return incident
 
 
-async def batch(folder, incident, *, repeats, offset, rule_only, start, replay=None):
+async def batch(folder, incident, *, repeats, offset, rule_only, start, replay=None, selected=None):
     root = folder / ("rule_check" if rule_only else "comparison")
     methods = ("rule",) if rule_only else METHODS
     plan = {
@@ -68,6 +71,8 @@ async def batch(folder, incident, *, repeats, offset, rule_only, start, replay=N
         },
         "limits": {m: limits(m) for m in methods},
     }
+    if selected is not None:
+        plan["selected"] = selected
     if replay is not None:
         plan["transport"] = "mcp_in_process"
         plan["replay"] = replay
@@ -84,6 +89,10 @@ async def batch(folder, incident, *, repeats, offset, rule_only, start, replay=N
     for i in range(repeats):
         pos = (i + offset) % len(methods)
         order = methods[pos:] + methods[:pos]
+        if selected is not None:
+            order = [m for m in order if f"{i+1:02d}-{m}" in selected]
+            if not order:
+                continue
         print(folder.name, i + 1, " -> ".join(order), flush=True)
         if not start:
             continue
@@ -104,8 +113,10 @@ async def batch(folder, incident, *, repeats, offset, rule_only, start, replay=N
                 row.update(result)
                 rounds = row["model_rounds"]
                 cap = row["limits"]
+                retries = row.get("model_retries", 0)
                 if (row["tool_attempts"] > cap["tool_attempts"] or rounds > cap["model_rounds"]
-                        or row["model_calls"] - rounds > cap["report_calls"]):
+                        or not 0 <= retries <= cap.get("model_retries", 0)
+                        or not 0 <= row["model_calls"] - rounds - retries <= cap["report_calls"]):
                     row.update(status="failed", stop_reason="budget_violation")
             except Exception as exc:
                 row.update(status="failed", stop_reason="measurement_error",
@@ -113,6 +124,8 @@ async def batch(folder, incident, *, repeats, offset, rule_only, start, replay=N
             row["finished_at"] = now_utc().isoformat()
             write_atomic(path, json_bytes(row))
             print(path.name, row["status"], row.get("stop_reason"), flush=True)
+            if issue := row.get("validation_issue"):
+                print("草稿校验失败", issue["code"], issue["path"], issue["evidence_ids"], flush=True)
             failed |= row["status"] != "completed"
     return int(failed)
 

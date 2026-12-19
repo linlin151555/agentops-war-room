@@ -1,15 +1,17 @@
 """阶段 C 的证据核对、关联和补查规则。"""
 
 import json
+import re
 
-from agent.investigation.multi_state import FollowupPlan, MultiInvestigationState
+from agent.investigation.budget import MAX_TOOLS as MAX_TOOL_ATTEMPTS
+from agent.investigation.multi_state import FollowupPlan, MultiInvestigationState, PaymentCheck
 from agent.investigation.reporting import verified_raw_ref
+from agent.investigation.selection import normalize_trace_id
 from agent.schemas import Evidence
 from agent.storage import EvidenceStore
 
 
-FOLLOWUP_TASK = "followup:payment_up"
-MAX_TOOL_ATTEMPTS = 5
+FOLLOWUP_TASK = "followup:payment"
 PAYMENT_FAILURES = {"payment_timeout", "payment_unavailable", "payment_db_pool_timeout"}
 
 
@@ -90,6 +92,36 @@ def evidence_associations(evidence: dict[str, Evidence]) -> list[dict]:
     ]
 
 
+def payment_check(record: Evidence, row: dict, signal: str) -> FollowupPlan | None:
+    common: PaymentCheck = {
+        "task_id": FOLLOWUP_TASK, "service_name": "payment", "tool_budget": 1,
+        "evidence_id": record.evidence_id,
+        "reason": f"{record.kind} 观测到 {signal}",
+        "question": "同一请求在 Payment 侧有哪些处理结果和耗时记录？",
+    }
+    if signal in {"payment_unavailable", "Order POST 连接失败"}:
+        return {
+            **common, "expert": "metrics", "tool_name": "query_metrics", "metric": "up",
+            "question": "同一时间窗内，Payment 的监控抓取状态怎样？",
+        }
+
+    trace_id = normalize_trace_id(row.get("trace_id"))
+    request_id = row.get("request_id")
+    if not trace_id and not (
+        isinstance(request_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", request_id)
+    ):
+        return None
+    pool = signal in {"payment_db_pool_timeout", "db.pool_hold TimeoutError"}
+    if pool:
+        common["question"] = "Payment 是否记录了同一请求的连接池等待超时？"
+    return {
+        **common, "expert": "logs_traces", "tool_name": "query_logs",
+        "match_key": "trace_id" if trace_id else "request_id",
+        "match_value": trace_id or request_id,
+        "event": "db_pool_wait_timeout" if pool else None,
+    }
+
+
 def plan_followup(
     state: MultiInvestigationState,
     evidence: dict[str, Evidence],
@@ -102,21 +134,37 @@ def plan_followup(
     ):
         return None
 
-    for record in evidence.values():
-        if record.kind != "logs" or record.quality != "observed" or "order" not in record.service_names:
+    observed = [r for r in evidence.values() if r.quality == "observed"]
+    detail = next((r for r in observed if r.kind == "trace"), None)
+    selected = detail.query.get("trace_id") if detail else None
+    rows = [(r, row) for r in observed if r.kind == "logs" and "order" in r.service_names
+            for row in r.observations.get("logs", [])]
+
+    # 优先核对已展开的链路，避免混合故障时选中另一笔订单。
+    fallback = None
+    for record, row in rows:
+        if row.get("event") not in PAYMENT_FAILURES:
             continue
-        for row in record.observations.get("logs", []):
-            event = row.get("event")
-            if event in PAYMENT_FAILURES:
-                return {
-                    "task_id": FOLLOWUP_TASK,
-                    "expert": "metrics",
-                    "tool_name": "query_metrics",
-                    "service_name": "payment",
-                    "metric": "up",
-                    "tool_budget": 1,
-                    "evidence_id": record.evidence_id,
-                    "question": "同一时间窗内，Payment 的监控抓取状态怎样？",
-                    "reason": f"Order 日志观测到 {event}",
-                }
-    return None
+        plan = payment_check(record, row, row["event"])
+        if plan and (not selected or row.get("trace_id") == selected):
+            return plan
+        fallback = fallback or plan
+
+    if detail and selected:
+        spans = detail.observations.get("spans", [])
+        if any(s.get("service_name") == "payment" and s.get("name") == "db.pool_hold"
+               and s.get("error_type") == "TimeoutError" for s in spans):
+            return payment_check(detail, detail.query, "db.pool_hold TimeoutError")
+        status = next((s["http_status_code"] for s in spans
+                       if s.get("service_name") == "order" and s.get("name") == "POST /orders"
+                       and s.get("http_status_code") in (503, 504)), None)
+        if status:
+            if any(s.get("service_name") == "order" and s.get("name") == "POST"
+                   and s.get("kind") == "SPAN_KIND_CLIENT"
+                   and s.get("error_type") in {"ConnectError", "ConnectTimeout", "ConnectionError"}
+                   for s in spans):
+                return payment_check(detail, detail.query, "Order POST 连接失败")
+            return payment_check(detail, detail.query, f"POST /orders {status}")
+
+    # 搜索可能只展开无关的 SELECT，仍可单独核对有明确异常的 Order 日志。
+    return fallback

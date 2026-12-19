@@ -8,11 +8,13 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import HumanMessage, SystemMessage
 from langgraph.graph import END, START, StateGraph
 
-from agent.investigation.experts import ExpertRun, InvestigationTools, run_expert
+from agent.investigation.budget import MAX_ROUNDS, MAX_TOOLS
+from agent.investigation.request_facts import request_facts
+from agent.investigation.experts import ExpertRun, InvestigationTools, choose_argument, run_expert
 from agent.investigation.multi_evidence import FOLLOWUP_TASK, aggregate_evidence, evidence_associations, plan_followup
 from agent.investigation.projection import model_evidence, model_json
 from agent.investigation.prompts import REPORT_SYSTEM_PROMPT
-from agent.investigation.reporting import ReportDraft, ReportInput, evidence_finding, save_report
+from agent.investigation.reporting import ReportDraft, ReportInput, effective_records, evidence_finding, save_report
 from agent.mcp_client import open_mcp_client
 from agent.investigation.model import build_model
 from agent.investigation.multi_state import ExpertName, MultiInvestigationState, PlannedTask
@@ -23,6 +25,36 @@ from agent.investigation.trajectory import InvestigationTrace, invoke_model
 
 METRICS_TASK = "initial:metrics"
 LOGS_TRACES_TASK = "initial:logs_traces"
+EXTRA_METRICS_TASK = "followup:extra_metrics"
+
+
+async def supplement_metrics(state, update, tools, model):
+    """只在两个专家合流后仍有缺口时，用剩余额度核查入口服务指标。"""
+    remaining = MAX_TOOLS - update["tool_attempts"]
+    if (model is None or tools.disconnected or remaining <= 0
+            or update["model_rounds"] >= MAX_ROUNDS
+            or EXTRA_METRICS_TASK in state["branch_results"]
+            or not {METRICS_TASK, LOGS_TRACES_TASK}.issubset(state["plan"])
+            or not update["missing_evidence"]):
+        return None
+    service = state["incident"].service_name
+    seen = {e.query.get("metric") for e in update["evidence"].values()
+            if e.kind == "metrics" and service in e.service_names}
+    metrics = [m for m in ("errors", "latency_p95", "requests", "up") if m not in seen]
+    if not metrics:
+        return None
+    plans = {"skip": [], **{m: [m] for m in metrics}}
+    if remaining > 1:
+        plans["overview"] = metrics[:remaining]
+    run = ExpertRun(EXTRA_METRICS_TASK, "metrics", remaining, tools)
+    choice = await choose_argument(
+        run, model, tool_name="select_metrics", argument="plan", values=list(plans),
+        role="按缺失证据选择一个指标补查方案。不能补足缺口时选 skip。仅选择方案，不直接执行查询。",
+        context={"service": service, "missing": update["missing_evidence"], "plans": plans},
+    )
+    for metric in plans[choice]:
+        await run.query("query_metrics", {"service_name": service, "metric": metric})
+    return run.receipt(skipped=not plans[choice])
 
 
 def supervisor(state: MultiInvestigationState):
@@ -77,6 +109,7 @@ async def finish_report(
         "incident": state["incident"].model_dump(mode="json"),
         "evidence": [model_evidence(record) for record in evidence.values()],
         "associations": evidence_associations(evidence),
+        "request_facts": request_facts(effective_records(evidence.values(), trace.store if trace else None)),
         "branch_status": {
             task_id: receipt["status"] for task_id, receipt in state["branch_results"].items()
         },
@@ -95,12 +128,12 @@ async def finish_report(
             SystemMessage(content=REPORT_SYSTEM_PROMPT + multi_guidance),
             HumanMessage(content=model_json(context)),
         ], trace=trace, role="report", node="finish")
-        return {"report_draft": reply.text, "model_calls": rounds + 1}
+        return {"report_draft": reply.text, "model_calls": trace.progress.model_calls if trace else rounds + 1}
     except Exception:
         return {
             "report_draft": "",
             "report_error": "report_model_failed",
-            "model_calls": rounds + 1,
+            "model_calls": trace.progress.model_calls if trace else rounds + 1,
         }
 
 
@@ -141,6 +174,14 @@ def build_multi_graph(
                     reason=plan["reason"], tool_budget=plan["tool_budget"],
                     evidence_id=plan["evidence_id"],
                 )
+        # 已安排的 Payment 查询先执行，避免两次分配同一份剩余额度。
+        if plan is None or FOLLOWUP_TASK in state["branch_results"]:
+            receipt = await supplement_metrics(state, update, tools, model)
+            if receipt is not None:
+                receipts = {**state["branch_results"], EXTRA_METRICS_TASK: receipt}
+                state = {**state, "branch_results": receipts}
+                update = await asyncio.to_thread(aggregate_evidence, state, tools.store)
+                update["branch_results"] = {EXTRA_METRICS_TASK: receipt}
         update = {**update, "followup_plan": plan}
         if trace is not None:
             trace.emit(
@@ -154,11 +195,22 @@ def build_multi_graph(
         plan = state["followup_plan"]
         assert plan is not None
         run = ExpertRun(plan["task_id"], plan["expert"], plan["tool_budget"], tools)
-        record = await run.query(plan["tool_name"], {
-            "service_name": plan["service_name"], "metric": plan["metric"],
-        })
-        if record is None or record.quality == "empty":
-            run.unresolved.append("未取得同时间窗的 Payment up 采样")
+        if plan["tool_name"] == "query_metrics":
+            record = await run.query("query_metrics", {
+                "service_name": plan["service_name"], "metric": plan["metric"],
+            })
+            if record is None or record.quality == "empty":
+                run.unresolved.append("未取得同时间窗的 Payment up 采样")
+        else:
+            key, value = plan["match_key"], plan["match_value"]
+            event = plan["event"]
+            record = await run.query("query_logs", {
+                "service_name": plan["service_name"], key: value, "event": event, "limit": 20,
+            })
+            rows = record.observations.get("logs", []) if record else []
+            if not any(row.get(key) == value and (not event or row.get("event") == event)
+                       for row in rows):
+                run.unresolved.append(f"未取得同一请求的 Payment {event or '业务'}日志")
         return {"branch_results": {plan["task_id"]: run.receipt()}}
 
     async def finish_node(state: MultiInvestigationState):

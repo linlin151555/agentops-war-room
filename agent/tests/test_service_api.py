@@ -167,7 +167,7 @@ class ServiceApiTests(unittest.IsolatedAsyncioTestCase):
         decision = AsyncMock()
         report_model = AsyncMock()
 
-        async def decide(messages):
+        async def decide(messages, *, reasoning_effort=None):
             if decision.ainvoke.await_count == 1:
                 return AIMessage(content="", tool_calls=[
                     {"name": "query_metrics", "id": "metric", "args": {}},

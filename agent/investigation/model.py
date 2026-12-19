@@ -1,5 +1,7 @@
 """创建诊断模型，并绑定允许使用的查询工具。"""
 
+import os
+
 from langchain.chat_models import init_chat_model
 from langchain_core.language_models.chat_models import BaseChatModel
 
@@ -28,7 +30,19 @@ TOOL_REGISTRY = {
 }
 
 
-def build_model() -> BaseChatModel:
+def reasoning_options(role: str, override: str | None = None) -> dict[str, str]:
+    """仅为 GLM-5.4 调查请求设置档位。复杂事件可显式覆盖本次运行。"""
+    if MODEL_NAME.lower() != "glm-5.4":
+        if override:
+            raise ValueError("当前思考档位实验仅适用于 glm-5.4")
+        return {}
+    effort = override or os.getenv("AGENT_REASONING_EFFORT", "").strip().lower() or "low"
+    if effort not in ("low", "high", "max"):
+        raise ValueError("AGENT_REASONING_EFFORT 仅支持 low、high、max")
+    return {"reasoning_effort": effort}
+
+
+def build_model(*, timeout_seconds: float | None = None) -> BaseChatModel:
     """按照配置创建基础聊天模型。"""
 
     if not MODEL_PROVIDER:
@@ -42,7 +56,7 @@ def build_model() -> BaseChatModel:
 
     options = {
         "api_key": MODEL_API_KEY,
-        "timeout": MODEL_TIMEOUT_SECONDS,
+        "timeout": MODEL_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds,
         "max_retries": MODEL_MAX_RETRIES,
     }
 

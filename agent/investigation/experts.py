@@ -13,7 +13,8 @@ from openai import OpenAIError
 from agent.mcp_client import call_evidence
 from agent.investigation.multi_state import BranchResult, ExpertName, PlannedTask
 from agent.investigation.projection import model_evidence, model_json
-from agent.schemas import Evidence, IncidentCreate
+from agent.investigation.selection import ERROR_EVENTS, failure_kind
+from agent.schemas import MAX_LOG_ROWS, Evidence, IncidentCreate
 from agent.storage import EvidenceStore
 from agent.investigation.trajectory import InvestigationTrace, invoke_model, trace_call
 
@@ -24,7 +25,6 @@ EXPERT_TOOLS = {
     "metrics": {"query_metrics"},
     "logs_traces": {"query_logs", "search_traces", "get_trace"},
 }
-LOG_EVENTS = {"order": "payment_timeout", "payment": "db_pool_wait_timeout"}
 
 
 @dataclass
@@ -144,20 +144,39 @@ def trace_ids(record: Evidence | None, row_key: str) -> list[str]:
     ))
 
 
+def failure_trace_ids(record: Evidence | None) -> list[str]:
+    """每种明确异常选一条代表链路，缺少明确事件时再用状态信号。"""
+    if record is None:
+        return []
+    events, statuses = {}, {}
+    for row in model_evidence(record)["observations"].get("logs", []):
+        kind = failure_kind(row)
+        trace_id = row.get("trace_id")
+        if kind and trace_id:
+            group = events if kind in ERROR_EVENTS else statuses
+            group.setdefault(kind, trace_id)
+    return list(dict.fromkeys((events or statuses).values()))
+
+
 async def collect_logs_traces(
     run: ExpertRun,
     task: PlannedTask,
     model: BaseChatModel | None,
 ) -> None:
     service = run.tools.incident.service_name
-    event = LOG_EVENTS[service]
-    discovery = await run.query(
-        "query_logs", {"service_name": service, "event": event, "limit": 20},
-    )
+    if service == "order":
+        query = {"service_name": service, "limit": MAX_LOG_ROWS}
+        description = "Order 业务日志"
+    else:
+        query = {"service_name": service, "event": "db_pool_wait_timeout", "limit": 20}
+        description = "db_pool_wait_timeout 日志"
+    discovery = await run.query("query_logs", query)
     if discovery is None or discovery.quality == "empty":
-        run.unresolved.append(f"未取得 {event} 日志观测")
+        run.unresolved.append(f"未取得 {description}观测")
 
-    candidates = trace_ids(discovery, "logs")
+    candidates = (
+        failure_trace_ids(discovery) if service == "order" else trace_ids(discovery, "logs")
+    )
     if not candidates and not run.tools.disconnected:
         discovery = await run.query("search_traces", {"service_name": service})
         candidates = trace_ids(discovery, "traces")

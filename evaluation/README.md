@@ -1,5 +1,18 @@
 # AgentOps 评测
 
+## 按案例、方法和轮次复测
+
+在项目根目录执行以下命令可预览第 01 项的两次调查。加上 `--execute` 后会使用原来的实验流程，在本地主栈重新生成 c03 故障窗口和 c07 正常窗口，实际调用模型。
+
+```powershell
+.\venv\Scripts\python.exe -X utf8 -m evaluation.run_suite --baseline w820261216205143 --select c03:single:2 --select c07:single:1
+```
+
+- 每个 `--select 案例:方法:轮次` 只选一条，方法支持 `rule`、`single`、`multi`。轮次沿用原计划编号，选第 2 轮会直接运行一次，不执行第 1 轮。合成案例仍使用原回放后端。
+- `--baseline` 读取历史批次并核对模型和预算。第 02 项后所有方法最多尝试 7 次工具，Single 和 Multi 各有 3 次模型采证、1 次报告，Rule 不调用模型。旧 5/2 计划及仅 Single 调整过的计划只供历史对照，预览会标明预算变化，`comparison.json` 保存两侧的 `limits`。新窗口的请求和时间戳会变化，轮次编号不保证模型输出或流量相同。
+- 新实验省略 `--batch`。用 `--batch 新批次名 --execute` 续跑会自动恢复选测范围，保留已归档的成功和失败记录。省略所有筛选参数新建批次时仍执行完整套件。
+- 查看 `artifacts/evaluation/<新批次>/comparison.json` 中的前后结论、耗时、Token 和调查编号。通过 `suite.json` 查找窗口，按 `artifacts/investigations/<调查编号>/report.md` 查看报告。严格通过和陈述支持度需按原流程复核，评分只统计选中的行。
+
 从 [Evaluation 全流程指南](evaluation_process.md) 开始。复核第 8 周实验可直接阅读 [独立评分与最终结论](week08/results.md) 和 [受控恢复记录](week08/recovery.md)。
 
 可复用的评测模块和案例直接放在本目录。按周保留基线、依赖快照和脱敏总结，运行产物留在项目根目录的 `artifacts/evaluation/`。旧版 week03、week07 题集与历史脚本沿用原路径。

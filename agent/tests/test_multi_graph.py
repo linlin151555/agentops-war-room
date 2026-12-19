@@ -1,4 +1,5 @@
 import asyncio
+import os
 import json
 import unittest
 from contextlib import asynccontextmanager
@@ -27,6 +28,8 @@ class MultiGraphTests(unittest.IsolatedAsyncioTestCase):
         self.lifecycle = []
         self.requests = []
         self.log_rows = []
+        self.payment_rows = []
+        self.detail = trace_payload()
         self.log_status = 200
         self.search_ids = []
         self.detail_status = 200
@@ -44,7 +47,7 @@ class MultiGraphTests(unittest.IsolatedAsyncioTestCase):
             side_effect=lambda: EvidenceClient(transport=httpx.MockTransport(self.backend)),
         ))
 
-    async def write_draft(self, messages):
+    async def write_draft(self, messages, *, reasoning_effort=None):
         context = json.loads(messages[-1].content)
         ids = [item["evidence_id"] for item in context["evidence"]]
         return AIMessage(content=json.dumps(draft(*ids)))
@@ -66,12 +69,19 @@ class MultiGraphTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(request.url.params["end"], str(END.timestamp()))
             return httpx.Response(200, json=metric_payload("1"))
         if path == "/loki/api/v1/query_range":
-            return httpx.Response(self.log_status, json=log_payload(*self.log_rows))
+            query = request.url.params["query"]
+            rows = self.payment_rows if 'service_name="payment"' in query else self.log_rows
+            for key in ("request_id", "trace_id", "event"):
+                marker = f" | {key}="
+                if marker in query:
+                    value = json.loads(query.split(marker)[1].split(" | ")[0])
+                    rows = [row for row in rows if row.get(key) == value]
+            return httpx.Response(self.log_status, json=log_payload(*rows[:int(request.url.params["limit"])]))
         if path == "/api/search":
             traces = [{"traceID": trace_id} for trace_id in self.search_ids]
             return httpx.Response(200, json={"traces": traces})
         self.assertEqual(path, f"/api/traces/{TRACE_ID}")
-        return httpx.Response(self.detail_status, json=trace_payload())
+        return httpx.Response(self.detail_status, json=self.detail)
 
     async def run_graph(self, symptom="检查 Order"):
         event = incident().model_copy(update={"symptom": symptom})
@@ -90,6 +100,22 @@ class MultiGraphTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[-1]["event"], "investigation_finished")
         self.assertEqual(sum(event["event"] == "investigation_finished" for event in events), 1)
         return result, report, events
+
+    @patch.dict(os.environ, AGENT_MODEL_RETRY_ONCE="1")
+    async def test_report_timeout_reuses_evidence_and_writes_once(self):
+        async def recover(messages, **options):
+            if self.model.ainvoke.await_count == 1:
+                raise TimeoutError()
+            return await self.write_draft(messages, **options)
+
+        self.model.ainvoke.side_effect = recover
+        result, report, events = await self.run_graph("只看指标")
+        self.assertEqual((result["model_rounds"], report["model_calls"]), (1, 3))
+        self.assertEqual(len(self.requests), 1)
+        first, second = self.model.ainvoke.await_args_list
+        self.assertEqual(first, second)
+        self.assertEqual(events[-1]["model_retries"], 1)
+        self.writer.assert_called_once()
 
     async def test_metrics_only_joins_with_a_skipped_receipt(self):
         result, report, events = await self.run_graph("只看指标")
@@ -137,12 +163,54 @@ class MultiGraphTests(unittest.IsolatedAsyncioTestCase):
                 self.model.ainvoke.assert_awaited_once()
                 self.writer.assert_called_once()
 
+    async def test_order_discovers_failures_after_normal_requests(self):
+        for event in ("payment_unavailable", "payment_db_pool_timeout", "payment_timeout"):
+            with self.subTest(event=event):
+                self.store = EvidenceStore(self.root)
+                self.log_rows = [
+                    {"event": "request_completed", "status_code": 201, "trace_id": "b" * 32}
+                    for _ in range(21)
+                ] + [{"event": event, "trace_id": TRACE_ID}]
+                result, _, _ = await self.run_graph()
+                logs, detail = result["branch_results"][multi_graph.LOGS_TRACES_TASK]["evidence"]
+                self.assertEqual(logs.observations["event_counts"].get(event, 0), 1)
+                self.assertIsNone(logs.query["event"])
+                self.assertEqual(detail.query["trace_id"], TRACE_ID)
+                self.assertIn(FOLLOWUP_TASK, result["branch_results"])
+
+    async def test_normal_logs_do_not_block_trace_search(self):
+        self.log_rows = [{"event": "request_completed", "status_code": 201, "trace_id": "b" * 32}]
+        self.search_ids = [TRACE_ID]
+        result, _, _ = await self.run_graph()
+        records = result["branch_results"][multi_graph.LOGS_TRACES_TASK]["evidence"]
+        self.assertEqual([r.kind for r in records], ["logs", "trace_search", "trace"])
+        self.assertNotIn(FOLLOWUP_TASK, result["branch_results"])
+
     async def test_logs_503_keeps_metrics_and_reports_the_gap(self):
         self.log_status = 503
         result, report, _ = await self.run_graph()
         self.assertTrue(any(item.kind == "metrics" for item in result["evidence"].values()))
         self.assertTrue(any("query_logs" in error for error in report["tool_errors"]))
-        self.assertTrue(any("payment_timeout" in gap for gap in report["missing_evidence"]))
+        self.assertTrue(any("Order 业务日志" in gap for gap in report["missing_evidence"]))
+
+    async def test_shared_budget_allows_three_decisions_and_seven_tools(self):
+        self.search_ids = [TRACE_ID, "b" * 32]
+
+        async def choose(messages, *, reasoning_effort=None):
+            if "补查方案" in messages[0].content:
+                name, args = "select_metrics", {"plan": "overview"}
+            elif "Logs/Traces" in messages[0].content:
+                name, args = "get_trace", {"trace_id": TRACE_ID}
+            else:
+                name, args = "query_metrics", {"metric": "up"}
+            return AIMessage(content="", tool_calls=[{"name": name, "args": args, "id": name}])
+
+        self.model.bind_tools.return_value.ainvoke.side_effect = choose
+        result, report, events = await self.run_graph()
+        self.assertEqual((result["tool_attempts"], result["model_rounds"]), (7, 3))
+        self.assertEqual(report["model_calls"], 4)
+        self.assertEqual(sum(e["event"] == "tool_result" for e in events), 7)
+        self.assertEqual(len(self.requests), 7)
 
     async def test_trace_failure_preserves_prior_evidence_and_attempts(self):
         self.search_ids = [TRACE_ID]
@@ -157,7 +225,7 @@ class MultiGraphTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([event["tool_name"] for event in failed], ["get_trace"])
 
     async def test_followup_uses_same_session_and_returns_to_aggregate_once(self):
-        self.log_rows = [{"event": "payment_timeout", "trace_id": TRACE_ID}]
+        self.log_rows = [{"event": "payment_unavailable", "trace_id": TRACE_ID}]
         result, _, events = await self.run_graph()
         self.assertEqual(self.lifecycle, ["open", "closed"])
         receipt = result["branch_results"][FOLLOWUP_TASK]
@@ -171,6 +239,42 @@ class MultiGraphTests(unittest.IsolatedAsyncioTestCase):
                               ["/api/v1/query_range", "/api/v1/query_range",
                                "/loki/api/v1/query_range", f"/api/traces/{TRACE_ID}"])
         self.writer.assert_called_once()
+
+    async def test_pool_followup_matches_only_selected_trace(self):
+        self.log_rows = [{"event": "payment_db_pool_timeout", "trace_id": TRACE_ID}]
+        self.payment_rows = [
+            {"event": "db_pool_wait_timeout", "trace_id": "b" * 32},
+            {"event": "db_pool_wait_timeout", "trace_id": TRACE_ID},
+        ]
+        result, _, _ = await self.run_graph()
+        receipt = result["branch_results"][FOLLOWUP_TASK]
+        record, = receipt["evidence"]
+        self.assertEqual(record.kind, "logs")
+        self.assertEqual(record.service_names, ["payment"])
+        self.assertEqual(record.query["event"], "db_pool_wait_timeout")
+        self.assertEqual(record.query["trace_id"], TRACE_ID)
+        self.assertEqual(record.observations["logs"], [self.payment_rows[1]])
+        self.assertEqual((receipt["tool_attempts"], result["tool_attempts"]), (1, 4))
+
+    async def test_trace_without_order_logs_can_trigger_payment_check(self):
+        self.search_ids = [TRACE_ID]
+        span = self.detail["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+        span["attributes"] = [{"key": "http.status_code", "value": {"intValue": "503"}}]
+        result, _, _ = await self.run_graph()
+        receipt = result["branch_results"][FOLLOWUP_TASK]
+        record, = receipt["evidence"]
+        self.assertEqual(record.service_names, ["payment"])
+        self.assertEqual(record.query["trace_id"], TRACE_ID)
+        self.assertEqual(record.quality, "empty")
+        self.assertTrue(receipt["unresolved"])
+
+    async def test_timeout_followup_uses_request_id_without_trace(self):
+        self.log_rows = [{"event": "payment_timeout", "request_id": "req-1"}]
+        self.payment_rows = [{"event": "payment_completed", "request_id": "req-1"}]
+        result, _, _ = await self.run_graph()
+        record, = result["branch_results"][FOLLOWUP_TASK]["evidence"]
+        self.assertEqual(record.query["request_id"], "req-1")
+        self.assertEqual(record.observations["event_counts"], {"payment_completed": 1})
 
     async def test_exhausted_budget_skips_followup_and_saves_report(self):
         self.log_rows = [{"event": "payment_timeout", "trace_id": TRACE_ID}]

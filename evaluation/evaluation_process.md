@@ -103,7 +103,7 @@ $run = "artifacts/evaluation/$batch"
 ### 脚本如何保证可比性
 
 1. [prepare.py](prepare.py) 发 6 笔健康订单，执行样本负载并锁定 UTC 窗口。尝试清理后发 3 笔复核订单，用请求编号交集验证遥测。只有 ready 窗口进入调查，未复现和清理异常另记。
-2. [evaluate.py](evaluate.py) 按计划轮换 Rule、Single、Multi 的先后顺序。每种方法上限为 5 次工具尝试和 180 秒。Single 与 Multi 各有 2 轮采证模型调用及 1 次报告生成，Rule 不调用模型。每轮独立归档。max_tool_calls 可正常完成，另看 tool_budget_exhausted 判断是否真有多余请求被拒。
+2. [evaluate.py](evaluate.py) 按计划轮换 Rule、Single、Multi 的先后顺序。第 02 项调整后每种方法上限为 7 次工具尝试和 180 秒。Single 与 Multi 各有 3 次采证模型调用及 1 次报告生成，Rule 不调用模型。复核历史批次时以归档 plan.json 为准。每轮独立归档。max_tool_calls 可正常完成，另看 tool_budget_exhausted 判断是否真有多余请求被拒。
 3. [robustness.py](robustness.py) 通过进程内 MCP 提供[固定遥测](replay.py)，模型仍真实运行。保存 snapshot.json、数据和适配器哈希。真实窗口固定时间范围，遥测仍可能迟到。回放固定底层数据。
 
 | 组别 | 受测条件 | 三方法调查数 |

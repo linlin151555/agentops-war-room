@@ -85,9 +85,11 @@ def paired(rows):
     index = {(r["group"], r["case"], r["trial"], r["method"]): r for r in rows}
     results = defaultdict(Counter)
     for (group, case, trial, method), row in index.items():
-        if method != "rule" or row["kind"] == "failure":
+        if row["kind"] == "failure":
             continue
         for a, b in combinations(methods, 2):
+            if method != a or (group, case, trial, b) not in index:
+                continue
             x, y = (index[group, case, trial, m]["passed"] for m in (a, b))
             if None in (x, y):
                 key = "pending"

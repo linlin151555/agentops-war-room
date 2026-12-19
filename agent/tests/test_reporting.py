@@ -55,6 +55,52 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(report["report_status"], "fallback")
         self.assertIn("原始证据内容校验失败", report["validation_error"])
 
+    def test_foreign_id_locates_second_reference_and_preserves_original(self):
+        bad = "ev_caad19467f91dea9ef7a9c38"
+        proposal = draft(self.record.evidence_id, self.record.evidence_id)
+        proposal["findings"][1]["evidence_ids"].append(bad)
+        text = json.dumps(proposal, ensure_ascii=False)
+        report = self.report(text)
+        self.assertEqual(report["report_status"], "fallback")
+        self.assertEqual(report["evidence_links"], {})
+        self.assertEqual(report["validation_issue"], {
+            "code": "foreign_evidence", "path": "findings[1].evidence_ids[1]", "evidence_ids": [bad]})
+        saved = json.loads((self.store.folder / report["rejected_draft_ref"]).read_bytes())
+        self.assertEqual(saved["draft_text"], text)
+        self.assertNotIn(bad, saved["available_evidence"])
+        self.assertIn("findings[1].evidence_ids[1]", (self.store.folder / "report.md").read_text("utf8"))
+
+    def test_empty_only_hypothesis_and_mixed_control(self):
+        empty = self.save_record(self.store, quality="empty")
+        proposal = draft(self.record.evidence_id)
+        proposal["conclusion"] = "likely_cause"
+        proposal["hypotheses"] = [
+            dict(explanation="有采样", evidence_ids=[self.record.evidence_id], confidence="medium"),
+            dict(explanation="仅空查询", evidence_ids=[empty.evidence_id], confidence="low"),
+        ]
+        state = dict(incident=incident(), evidence={r.evidence_id: r for r in (self.record, empty)},
+                     tool_errors=[], model_rounds=1, tool_attempts=2, report_draft=json.dumps(proposal))
+        report = save_report(self.store, state)
+        self.assertEqual(report["validation_issue"], {
+            "code": "empty_observations", "path": "hypotheses[1].evidence_ids",
+            "evidence_ids": [empty.evidence_id]})
+        self.assertEqual(report["report_status"], "fallback")
+        proposal["hypotheses"][1]["evidence_ids"].append(self.record.evidence_id)
+        proposal["hypotheses"][1]["explanation"] = "两次查询分别为空和有采样"
+        state["report_draft"] = json.dumps(proposal)
+        self.assertEqual(save_report(self.store, state)["report_status"], "validated")
+
+    def test_bad_structure_and_model_failure_are_distinct(self):
+        proposal = draft(self.record.evidence_id)
+        del proposal["findings"][0]["statement"]
+        report = self.report(json.dumps(proposal))
+        self.assertEqual(report["validation_issue"]["path"], "findings[0].statement")
+        other = EvidenceStore(self.directory)
+        report = save_report(other, dict(incident=incident(), evidence={}, tool_errors=[],
+                             model_rounds=0, tool_attempts=0, report_error="report_model_failed"))
+        self.assertNotIn("validation_issue", report)
+        self.assertFalse((other.folder / "rejected_draft.json").exists())
+
     def test_same_evidence_id_from_another_investigation_is_rejected(self):
         other = self.save_record(EvidenceStore(self.directory))
         self.assertEqual(other.evidence_id, self.record.evidence_id)

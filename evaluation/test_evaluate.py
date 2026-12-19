@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import unittest
 from contextlib import asynccontextmanager
 from importlib.util import find_spec
@@ -72,6 +73,11 @@ class EvaluationTests(unittest.IsolatedAsyncioTestCase):
         data = {"http": logs(row("request_completed", status_code=201)),
                 "order": logs(row("order_completed", order_status="PAID")),
                 "payment": logs(row("payment_completed", payment_status="SUCCEEDED")), "up": up(1)}
+        for key, record in data.items():
+            record.start, record.end = self.event.start, self.event.end
+            record.kind = "metrics" if key == "up" else "logs"
+            record.service_names = ["payment" if key in ("up", "payment") else "order"]
+            record.quality, record.query = "observed", {}
         self.assertEqual(baseline.decide(data, []).conclusion, "no_anomaly_observed")
         self.assertEqual(baseline.decide(data, ["error"]).conclusion, "insufficient_evidence")
         self.assertEqual(baseline.decide({}, []).conclusion, "insufficient_evidence")
@@ -102,13 +108,14 @@ class EvaluationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(result["tool_failures"]), 4)
 
     def test_budget_configuration(self):
-        self.assertEqual(graph.DEFAULT_BUDGET, graph.SingleBudget(tools=8, rounds=4))
+        self.assertEqual(graph.DEFAULT_BUDGET, graph.SingleBudget(tools=7, rounds=3))
         for tools, rounds in [(0, 2), (6, 0), (9, 2), (5, 5), (True, 2), (5, 2.0)]:
             with self.subTest(tools=tools, rounds=rounds), self.assertRaises(ValueError):
                 graph.SingleBudget(tools=tools, rounds=rounds)
-        for method in ("single", "multi"):
+        self.assertEqual(evaluate.limits("rule"), dict(tool_attempts=7, model_rounds=0, report_calls=0, seconds=180))
+        for method, tools, rounds in (("single", 7, 3), ("multi", 7, 3)):
             self.assertEqual(evaluate.limits(method), {
-                "tool_attempts": 5, "model_rounds": 2, "report_calls": 1, "seconds": 180,
+                "tool_attempts": tools, "model_rounds": rounds, "report_calls": 1, "seconds": 180,
             })
 
     async def test_single_limits(self):
@@ -117,8 +124,8 @@ class EvaluationTests(unittest.IsolatedAsyncioTestCase):
                               start=incident.start, end=incident.end, query={}, payload={},
                               observations={"sample_count": 1}, quality="observed", summary="样本")
 
-        for sizes, reason in [([7], "max_tool_calls"), ([1, 1], "max_rounds"),
-                              ([3, 4], "max_tool_calls")]:
+        for sizes, reason in [([8], "max_tool_calls"), ([1, 1, 1], "max_rounds"),
+                              ([2, 3, 2], "max_tool_calls"), ([3, 4], "max_tool_calls")]:
             agent, report = AsyncMock(), AsyncMock()
             agent.ainvoke.side_effect = [
                 AIMessage(content="", tool_calls=[
@@ -131,16 +138,16 @@ class EvaluationTests(unittest.IsolatedAsyncioTestCase):
                 graph, "build_model", return_value=report
             ), patch.object(graph, "run_mcp_tool", side_effect=metric) as tool:
                 result = await compare.measure(self.event, "single", execute=evaluate.execute)
-            self.assertEqual(tool.await_count, min(sum(sizes), 5))
+            self.assertEqual(tool.await_count, min(sum(sizes), 7))
             self.assertEqual(agent.ainvoke.await_count, len(sizes))
             self.assertEqual(report.ainvoke.await_count, 1)
             self.assertEqual(result["model_rounds"], len(sizes))
             self.assertEqual(result["model_calls"], len(sizes) + 1)
             self.assertEqual(result["tool_attempts"], tool.await_count)
-            self.assertEqual(len(result["tool_errors"]), max(sum(sizes) - 5, 0))
+            self.assertEqual(len(result["tool_errors"]), max(sum(sizes) - 7, 0))
             self.assertEqual(result["tool_failures"], [])
             self.assertEqual(result["stop_reason"], reason)
-            self.assertEqual((graph.MAX_TOOLS, graph.MAX_ROUNDS), (8, 4))
+            self.assertEqual((graph.MAX_TOOLS, graph.MAX_ROUNDS), (7, 3))
 
     async def test_timeout_retains_progress(self):
         async def wait(event, trace):
@@ -150,6 +157,20 @@ class EvaluationTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(compare, "DEADLINE_SECONDS", 0.03):
             result = await compare.measure(self.event, "rule", execute=wait)
         self.assertEqual((result["status"], result["tool_attempts"]), ("timed_out", 1))
+
+    @patch.dict(os.environ, AGENT_MODEL_RETRY_ONCE="1")
+    async def test_retry_is_separate_from_report_budget(self):
+        async def run(event, method, *, execute):
+            retries = 1 if method == "single" else 2
+            return dict(status="completed", model_calls=4 + retries, model_rounds=3,
+                        model_retries=retries, tool_attempts=7)
+
+        with patch.object(evaluate, "measure", run):
+            await evaluate.batch(self.root, self.event, repeats=1, offset=0, rule_only=False,
+                                 start=True, selected=["01-single", "01-multi"])
+        folder = self.root / "comparison"
+        self.assertEqual(json.loads((folder / "01-single.json").read_bytes())["status"], "completed")
+        self.assertEqual(json.loads((folder / "01-multi.json").read_bytes())["stop_reason"], "budget_violation")
 
     async def test_rotation_resume_and_failure(self):
         calls = []

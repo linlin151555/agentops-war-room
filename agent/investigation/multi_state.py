@@ -33,16 +33,30 @@ def merge_branch_results(
     return {**current, **update}
 
 
-class FollowupPlan(TypedDict):
+class PaymentCheck(TypedDict):
     task_id: str
-    expert: Literal["metrics"]
-    tool_name: Literal["query_metrics"]
     service_name: Literal["payment"]
-    metric: Literal["up"]
     tool_budget: int
     evidence_id: str
     question: str
     reason: str
+
+
+class PaymentAvailability(PaymentCheck):
+    expert: Literal["metrics"]
+    tool_name: Literal["query_metrics"]
+    metric: Literal["up"]
+
+
+class PaymentLogs(PaymentCheck):
+    expert: Literal["logs_traces"]
+    tool_name: Literal["query_logs"]
+    match_key: Literal["trace_id", "request_id"]
+    match_value: str
+    event: Literal["db_pool_wait_timeout"] | None
+
+
+FollowupPlan = PaymentAvailability | PaymentLogs
 
 
 class MultiInvestigationState(TypedDict):

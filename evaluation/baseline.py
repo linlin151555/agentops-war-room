@@ -1,6 +1,6 @@
 """固定查询规则。只读 MCP，不访问案例配置或评分答案。"""
 
-from agent.investigation.reporting import Finding, Hypothesis, ReportDraft
+from agent.investigation.reporting import Finding, Hypothesis, ReportDraft, normal_order_count
 from agent.investigation.trajectory import trace_call
 from agent.mcp_client import call_evidence, open_mcp_client
 
@@ -20,7 +20,7 @@ def ids(records, key, **fields):
     }
 
 
-def decide(records, errors):
+def decide(records, errors, *, store=None):
     """对同一请求取交集。缺字段、空结果、不同请求都不能补成正证据。"""
     def report(conclusion, text, *keys, missing=()):
         refs = [records[k].evidence_id for k in keys if k in records]
@@ -61,17 +61,14 @@ def decide(records, errors):
             return report("likely_cause",
                           f"{min(unavailable)} 连接 Payment 失败，窗口内 up 出现 0，可能为 Payment 不可用。",
                           "http", "connection", "up")
-    else:
-        paid = ids(records, "order", event="order_completed", order_status="PAID")
-        success = ids(records, "payment", event="payment_completed", payment_status="SUCCEEDED")
-        created = ids(records, "http", status_code=201)
-        statuses = [r.get("status_code") for r in rows(records, "http")]
-        if (created and created == paid == success and minimum == 1 and not errors
-                and all(s in (200, 201) for s in statuses)
-                and not any(r.truncated for r in records.values())):
-            return report("no_anomaly_observed",
-                          f"可见的 {len(paid)} 笔订单与支付均成功，Payment 抓取正常。",
-                          "http", "order", "payment", "up")
+    elif not errors and not timeout and not failed:
+        try:
+            count = normal_order_count(records.values(), store)
+        except (ValueError, OSError) as exc:
+            return report("insufficient_evidence", "当前窗口无法确认整批交易正常。", missing=[str(exc)])
+        return report("no_anomaly_observed",
+                      f"本窗口核对的 {count} 笔订单均返回 201，订单 PAID、支付 SUCCEEDED，Payment 抓取正常。",
+                      "http", "order", "payment", "up")
 
     return report("insufficient_evidence", "当前窗口无法可靠区分故障原因或确认健康。",
                   missing=["需核对同一请求的 Order 错误、Payment 耗时或连接池事件，以及有效 up 样本。",
@@ -112,7 +109,7 @@ async def run_rule(incident, trace, tool_limit):
             await query("order", "order", event="order_completed")
             await query("payment", "payment", event="payment_completed")
 
-    draft = decide(records, errors)
+    draft = decide(records, errors, store=trace.store)
     return {
         "incident": incident, "evidence": {r.evidence_id: r for r in records.values()},
         "tool_attempts": trace.progress.tool_attempts, "tool_errors": errors,

@@ -15,8 +15,7 @@ from agent.config import (
     MODEL_TIMEOUT_SECONDS,
     PROJECT_ROOT,
 )
-from agent.investigation.graph import MAX_ROUNDS, MAX_TOOLS
-from agent.investigation.multi_evidence import MAX_TOOL_ATTEMPTS
+from agent.investigation.budget import MAX_ROUNDS, MAX_TOOLS
 from agent.schemas import IncidentCreate
 from agent.scripts._smoke import add_window_arguments, parse_incident
 from agent.investigation.service import DEADLINE_SECONDS
@@ -79,6 +78,7 @@ async def measure(incident: IncidentCreate, workflow: str, *, execute=None) -> d
         for evidence_id in entry["evidence_ids"]
     }
     model_calls = trace.progress.model_calls
+    retries = [e for e in events if e["event"] == "model_result" and e.get("retry")]
     return {
         "workflow": workflow,
         "investigation_id": store.investigation_id,
@@ -90,6 +90,8 @@ async def measure(incident: IncidentCreate, workflow: str, *, execute=None) -> d
         "report_status": report.get("report_status"),
         "conclusion": report.get("conclusion"),
         "validation_error": report.get("validation_error"),
+        "validation_issue": report.get("validation_issue"),
+        "rejected_draft_ref": report.get("rejected_draft_ref"),
         "reference_count": len(references),
         "verified_reference_count": len(references & report.get("evidence_links", {}).keys()),
         "archived_evidence_count": len(archive),
@@ -108,6 +110,9 @@ async def measure(incident: IncidentCreate, workflow: str, *, execute=None) -> d
         ],
         "model_rounds": trace.progress.model_rounds,
         "model_calls": model_calls,
+        "model_retries": trace.model_retries,
+        "retry_seconds": round(sum(e["elapsed_ms"] for e in retries) / 1000, 3),
+        "retry_succeeded": any(e["status"] == "ok" for e in retries),
         **token_totals(events, model_calls),
         "tool_errors": report.get("tool_errors", []),
         "missing_evidence": report.get("missing_evidence", []),
@@ -136,7 +141,7 @@ async def compare(incident: IncidentCreate, *, case: str | None = None) -> int:
         },
         "limits": {
             "single": {"tool_attempts": MAX_TOOLS, "model_rounds": MAX_ROUNDS, "report_calls": 1},
-            "multi": {"tool_attempts": MAX_TOOL_ATTEMPTS, "model_rounds": 2, "report_calls": 1},
+            "multi": {"tool_attempts": MAX_TOOLS, "model_rounds": MAX_ROUNDS, "report_calls": 1},
         },
         "runs": runs,
         "comparison_notes": None,

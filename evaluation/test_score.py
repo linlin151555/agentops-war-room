@@ -69,6 +69,16 @@ class ScoreTests(unittest.TestCase):
         self.assertIsNone(result["summary"]["dev/rule"]["success"])
         self.assertEqual(result["paired"]["dev/rule-single"]["pending"], 1)
 
+    def test_selected_rows_only(self):
+        self.make_run()
+        self.plan.update(selected=["01-single", "01-rule"])
+        (self.comp / "plan.json").write_bytes(json_bytes(self.plan))
+        rows, _ = score.collect([self.folder])
+        self.assertEqual([row["method"] for row in rows], ["rule", "single"])
+        for row in rows:
+            row["passed"] = None
+        self.assertEqual(list(metrics.paired(rows)), ["dev/rule-single"])
+
     def test_changed_raw_file(self):
         raw = self.make_run()
         score.export([self.folder], self.out)

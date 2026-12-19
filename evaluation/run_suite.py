@@ -99,7 +99,14 @@ def start_lab(runner):
     no_recovery()
     compose("config", "--quiet")
     PrimaryLab.from_compose()
-    running = compose("ps", "--services", "--status", "running", capture=True).stdout.split()
+    try:
+        running = compose("ps", "--services", "--status", "running", capture=True).stdout.split()
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or exc.stdout or str(exc)).strip()
+        raise RuntimeError(
+            f"Docker Compose 查询服务状态失败：{detail}\n"
+            "请用 docker info 检查引擎连接。若 Docker Desktop 未启动，执行 docker desktop start 后续跑本批次。"
+        ) from None
     if not running:
         compose("up", "-d", "--build")
     else:
@@ -150,7 +157,21 @@ def new_window(run, case, holdout, runner):
     return folder
 
 
-def inspect_rows(folder, repeats, offset, replay):
+def parse_selection(values):
+    selected = {}
+    for value in values:
+        parts = value.lower().split(":")
+        if len(parts) != 3:
+            raise ValueError("请使用 案例:方法:轮次，例如 c03:single:2")
+        case, method, trial = parts
+        repeats = REAL.get(case, (1 if case in VARIANTS else 0, 0))[0]
+        if method not in evaluate.METHODS or trial not in map(str, range(1, repeats + 1)):
+            raise ValueError(f"案例、方法或轮次无效 {value}")
+        selected.setdefault(case, set()).add(f"{int(trial):02d}-{method}")
+    return {case: sorted(keys) for case, keys in selected.items()}
+
+
+def inspect_rows(folder, repeats, offset, replay, selected=None, *, historical=False):
     if folder is None:
         return [], 0
     base = folder / "comparison"
@@ -158,11 +179,23 @@ def inspect_rows(folder, repeats, offset, replay):
         check(not list(base.glob("*.json")), f"缺少计划 {folder}")
         return [], 0
     plan = read(base / "plan.json")
+    expected = {m: evaluate.limits(m) for m in evaluate.METHODS}
+    # 历史基线允许读取独立重试组，续跑仍须严格匹配本批配置。
+    if historical:
+        for method in ("single", "multi"):
+            expected[method].pop("model_retries", None)
+            if plan["limits"][method].get("model_retries") == 1:
+                expected[method]["model_retries"] = 1
+    # 旧版统一 5/2 和仅 Single 7/3 的计划都只能作为只读基线。
+    legacy = {m: dict(cap, tool_attempts=5, model_rounds=0 if m == "rule" else 2)
+              for m, cap in expected.items()}
+    single_only = {**legacy, "single": expected["single"]}
     check(plan["model"] == dict(name=MODEL_NAME, provider=MODEL_PROVIDER,
                                 timeout_seconds=MODEL_TIMEOUT_SECONDS, max_retries=MODEL_MAX_RETRIES)
-          and plan["limits"] == {m: evaluate.limits(m) for m in evaluate.METHODS}
+          and (plan["limits"] == expected or (historical and plan["limits"] in (legacy, single_only)))
           and plan["methods"] == list(evaluate.METHODS) and plan["offset"] == offset
-          and plan["repeats"] == repeats and ("replay" in plan) == replay,
+          and plan["repeats"] == repeats and ("replay" in plan) == replay
+          and plan.get("selected") == selected,
           f"模型、顺序或预算发生变化 {folder}")
     if replay:
         snap = read(folder / "snapshot.json")
@@ -177,9 +210,13 @@ def inspect_rows(folder, repeats, offset, replay):
     for i in range(1, repeats + 1):
         for method in evaluate.METHODS:
             path = base / f"{i:02d}-{method}.json"
+            if selected is not None and path.stem not in selected:
+                check(not path.exists(), f"发现计划外记录 {path}")
+                continue
             if path.exists():
                 row = read(path)
                 check(row["workflow"] == method and row["trial"] == i
+                      and row["limits"] == plan["limits"][method]
                       and row["incident_sha256"] == plan["incident_sha256"]
                       and row["status"] in {"completed", "failed", "timed_out"},
                       f"未完成或不匹配，请核查原记录 {path}")
@@ -187,20 +224,67 @@ def inspect_rows(folder, repeats, offset, replay):
     return rows, sum(r["workflow"] != "rule" for r in rows)
 
 
-def suite(run, execute):
+def summary(row):
+    return {key: row.get(key) for key in (
+        "investigation_id", "status", "stop_reason", "conclusion", "seconds",
+        "limits", "tool_attempts", "model_rounds", "model_calls", "model_retries", "retry_seconds",
+        "retry_succeeded", "input_tokens", "output_tokens", "incident_sha256")}
+
+
+def suite(run, execute, selection=None, baseline=None):
     check(not (run / "pending.json").exists(), f"上次准备中断，请核查 {run / 'pending.json'} 和 Payment 状态")
+    scope = run / "selection.json"
+    if scope.exists():
+        saved_scope = read(scope)
+        check(not selection or selection == saved_scope["selection"], "续跑不能更改选测范围")
+        check(not baseline or baseline == saved_scope["baseline"], "续跑不能更改基线")
+        selection, baseline = saved_scope["selection"], saved_scope["baseline"]
+        check(selection, "选测范围为空")
+    elif selection:
+        check(not (run / "files.csv").exists(), "已有完整批次不能改为选测，请省略 --batch")
+    check(not baseline or selection, "--baseline 需要 --select")
+    check(not baseline or baseline.lower() != run.name.lower(), "基线与新批次不能相同")
     freeze(run, execute)
+    if execute and selection and not scope.exists():
+        write_atomic(scope, json_bytes(dict(selection=selection, baseline=baseline)))
     saved = windows(run)
     cases = prepare.load_cases()
     jobs = [(c, saved.get(c), n, off, False) for c, (n, off) in REAL.items()]
     jobs += [(v, robustness.OUTPUT / run.name / v, 1, 0, True) for v in VARIANTS]
+    if selection:
+        jobs = [job for job in jobs if job[0] in selection]
+    original = read(ROOT / baseline / "suite.json") if baseline else {}
+    comparisons = {}
     remaining = calls = 0
     for code, folder, n, off, replay in jobs:
-        rows, agents = inspect_rows(folder, n, off, replay)
-        remaining += n * 3 - len(rows)
-        calls += (n * 2 - agents) * 3
-        print(code, f"已有 {len(rows)}/{3*n}", "回放" if replay else ("复用窗口" if folder else "新窗口"))
-    print(f"批次 {run.name}，剩余 {remaining} 次调查，最多 {calls} 次模型调用（不含重试）", flush=True)
+        keys = selection[code] if selection else None
+        rows, _ = inspect_rows(folder, n, off, replay, keys)
+        total = len(keys) if keys else n * 3
+        remaining += total - len(rows)
+        for method in evaluate.METHODS:
+            planned = sum(k.endswith("-" + method) for k in keys) if keys else n
+            pending = planned - sum(r["workflow"] == method for r in rows)
+            cap = evaluate.limits(method)
+            calls += pending * (cap["model_rounds"] + cap["report_calls"] + cap.get("model_retries", 0))
+        print(code, *(keys or []), f"已有 {len(rows)}/{total}", "回放" if replay else ("复用窗口" if folder else "新窗口"))
+        if baseline:
+            check(code in original, f"基线没有 {code}")
+            source = Path(original[code]["folder"])
+            check(source.name == code, f"基线案例不符 {source}")
+            plan = read(source / "comparison" / "plan.json")
+            old, _ = inspect_rows(source, n, off, replay, plan.get("selected"), historical=True)
+            index = {f"{r['trial']:02d}-{r['workflow']}": r for r in old}
+            for key in keys:
+                check(key in index, f"基线缺少 {code}/{key}")
+                previous = index[key]["limits"]
+                current = evaluate.limits(index[key]["workflow"])
+                if previous != current:
+                    print("预算变化（工具/采证）", f"{previous['tool_attempts']}/{previous['model_rounds']}",
+                          "→", f"{current['tool_attempts']}/{current['model_rounds']}")
+                    print("额外模型重试", previous.get("model_retries", 0), "→", current.get("model_retries", 0))
+                comparisons[f"{code}/{key}"] = {"before": summary(index[key])}
+                print("基线", baseline, code, key, index[key].get("conclusion"), index[key].get("seconds"))
+    print(f"批次 {run.name}，剩余 {remaining} 次调查，最多 {calls} 次模型调用（含应用层重试）", flush=True)
     if not execute:
         return
     if calls:
@@ -208,19 +292,21 @@ def suite(run, execute):
         build_model()
     # SDK 的异步 HTTP 连接可能跨案例延迟释放。整个批次共享同一事件循环。
     with asyncio.Runner() as runner:
-        run_jobs(run, cases, jobs, runner)
+        run_jobs(run, cases, jobs, runner, selection, comparisons)
 
 
-def run_jobs(run, cases, jobs, runner):
+def run_jobs(run, cases, jobs, runner, selection, comparisons):
     lab = False
     results = {}
     for code, folder, n, off, replay in jobs:
-        rows, _ = inspect_rows(folder, n, off, replay)
-        fresh = len(rows) < n * 3
+        keys = selection[code] if selection else None
+        total = len(keys) if keys else n * 3
+        rows, _ = inspect_rows(folder, n, off, replay, keys)
+        fresh = len(rows) < total
         if fresh:
             print(f"开始 {code}", flush=True)
             if replay:
-                runner.run(robustness.run(code, run.name, start=True, offset=off))
+                runner.run(robustness.run(code, run.name, start=True, offset=off, selected=keys))
             else:
                 if not lab:
                     start_lab(runner)
@@ -228,9 +314,18 @@ def run_jobs(run, cases, jobs, runner):
                 if folder is None:
                     folder = new_window(run, code, cases[code].split == "holdout", runner)
                 runner.run(evaluate.batch(folder, evaluate.read_window(folder), repeats=n,
-                                          offset=off, rule_only=False, start=True))
-            rows, _ = inspect_rows(folder, n, off, replay)
-        check(len(rows) == 3*n, f"{code} 记录不完整")
+                                          offset=off, rule_only=False, start=True, selected=keys))
+            rows, _ = inspect_rows(folder, n, off, replay, keys)
+        check(len(rows) == total, f"{code} 记录不完整")
+        if comparisons:
+            for row in rows:
+                key = f"{code}/{row['trial']:02d}-{row['workflow']}"
+                comparisons[key]["after"] = summary(row)
+                print(key, "复测", row.get("conclusion"), row.get("seconds"), row.get("investigation_id"))
+                if row["limits"].get("model_retries"):
+                    print(key, "补发次数", row["model_retries"], "额外耗时（秒）", row["retry_seconds"],
+                          "补发获得响应", row["retry_succeeded"] if row["model_retries"] else "未触发")
+            write_atomic(run / "comparison.json", json_bytes(comparisons))
         failures = [f"{r['trial']}-{r['workflow']} {r.get('stop_reason')}"
                     for r in rows if r["status"] != "completed"]
         results[code] = dict(folder=str(folder), records=len(rows), failures=failures)
@@ -240,7 +335,7 @@ def run_jobs(run, cases, jobs, runner):
         check(not any(r.get("stop_reason") in {"budget_violation", "measurement_error"} for r in rows),
               f"{code} 计量异常")
         agents = [r for r in rows if r["workflow"] != "rule"]
-        check(not fresh or code == "f04" or not all(r["status"] != "completed" for r in agents),
+        check(selection or not fresh or code == "f04" or not all(r["status"] != "completed" for r in agents),
               f"{code} 两种模型方法全部失败，暂停排查")
     print("采集结束，失败记录仍需复核。", run / "suite.json")
 
@@ -249,8 +344,18 @@ def main():
     os.environ["PYTHONUTF8"] = "1"
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--batch", help="复用手册或脚本创建的批次名，省略时生成新批次")
+    parser.add_argument("--select", action="append", default=[], metavar="CASE:METHOD:TRIAL",
+                        help="只运行指定调查，可重复，例如 --select c03:single:2 --select c07:single:1")
+    parser.add_argument("--baseline", help="只读对照批次，按选定调查生成 comparison.json")
     parser.add_argument("--execute", action="store_true", help="真实注入实验故障并调用模型")
     args = parser.parse_args()
+    try:
+        selection = parse_selection(args.select)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.baseline and not (args.baseline.isascii() and args.baseline.isalnum()
+                              and (ROOT / args.baseline / "suite.json").is_file()):
+        parser.error("基线批次名无效或缺少 suite.json")
     name = args.batch or datetime.now().strftime("w8%Y%m%d%H%M%S")
     if not name.isascii() or not name.isalnum() or name.startswith("week") or name in {"replay", "knowledge"}:
         parser.error("请使用独立的英数字批次名")
@@ -259,7 +364,7 @@ def main():
         parser.error("找不到指定批次的 files.csv，检查拼写。新实验请省略 --batch")
     print("批次目录", run, flush=True)
     if not args.execute:
-        suite(run, False)
+        suite(run, False, selection, args.baseline)
         return
     import msvcrt
     ROOT.mkdir(parents=True, exist_ok=True)
@@ -267,7 +372,7 @@ def main():
         lock.seek(0)
         msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
         run.mkdir(exist_ok=bool(args.batch))
-        suite(run, True)
+        suite(run, True, selection, args.baseline)
 
 
 if __name__ == "__main__":

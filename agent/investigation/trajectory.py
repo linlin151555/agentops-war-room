@@ -8,7 +8,12 @@ from threading import Lock
 from time import perf_counter
 from uuid import uuid4
 
-from agent.config import MODEL_NAME
+from anyio import current_effective_deadline, current_time
+from openai import APIConnectionError, InternalServerError
+
+from agent.config import MODEL_NAME, MODEL_TIMEOUT_SECONDS
+from agent.investigation.budget import DEADLINE_SECONDS, retry_budget
+from agent.investigation.model import reasoning_options
 from agent.schemas import now_utc
 from agent.investigation.state import InvestigationProgress
 from agent.storage import EvidenceStore
@@ -48,6 +53,9 @@ class InvestigationTrace:
         self.workflow = workflow
         self.transport = transport
         self.progress = InvestigationProgress()
+        self.deadline = perf_counter() + DEADLINE_SECONDS
+        self.retry_limit = retry_budget(workflow)
+        self.model_retries = 0
         self.finished = False
         self.active_calls: dict[str, tuple[str, float, dict]] = {}
 
@@ -94,9 +102,33 @@ class InvestigationTrace:
         self.emit(
             "investigation_finished", status=status, stop_reason=reason,
             model_rounds=self.progress.model_rounds, model_calls=self.progress.model_calls,
-            tool_attempts=self.progress.tool_attempts,
+            tool_attempts=self.progress.tool_attempts, model_retries=self.model_retries,
         )
         self.finished = True
+
+
+def model_input_bytes(messages):
+    """计算消息正文和已生成的工具调用参数，不含协议封装与工具定义。"""
+    size = 0
+    for message in messages:
+        content = message.content
+        if not isinstance(content, str):
+            content = json.dumps(content, ensure_ascii=False, default=str)
+        size += len(content.encode("utf8"))
+        calls = getattr(message, "tool_calls", None)
+        if calls:
+            size += len(json.dumps(calls, ensure_ascii=False, default=str).encode("utf8"))
+    return size
+
+
+def error_causes(exc):
+    """只记异常类型，避免把请求正文和认证信息写入轨迹。"""
+    causes = []
+    cause = exc.__cause__ or exc.__context__
+    while cause is not None and len(causes) < 6:
+        causes.append(type(cause).__name__)
+        cause = cause.__cause__ or cause.__context__
+    return causes
 
 
 @contextmanager
@@ -114,9 +146,30 @@ def trace_call(trace: InvestigationTrace | None, kind: str, **fields):
         raise
     except Exception as exc:
         result.update(status="error", error_code=type(exc).__name__)
+        if kind == "model":
+            result["causes"] = error_causes(exc)
         raise
     finally:
         trace.finish_call(attempt_id, **result)
+
+
+def reserve_retry(trace: InvestigationTrace, role: str, exc: Exception) -> float:
+    """同一事件循环内检查并领取唯一一次重试，中间不让出执行权。"""
+    remaining = min(trace.deadline - perf_counter(), current_effective_deadline() - current_time())
+    # 留出收尾时间。采证失败还要为工具和最终报告留时间。
+    reserve = 5 if role == "report" else 10 + MODEL_TIMEOUT_SECONDS
+    timeout = min(MODEL_TIMEOUT_SECONDS, remaining - reserve)
+    if trace.model_retries >= trace.retry_limit:
+        reason = "retry_exhausted"
+    elif timeout < 10:
+        reason = "insufficient_time"
+    else:
+        reason = "retry"
+        trace.model_retries += 1
+    trace.emit("model_retry_decision", role=role, error_code=type(exc).__name__,
+               reason=reason, remaining_seconds=round(max(0, remaining), 3),
+               retry_timeout_seconds=timeout if reason == "retry" else 0)
+    return timeout if reason == "retry" else 0
 
 
 async def invoke_model(
@@ -125,13 +178,32 @@ async def invoke_model(
 ):
     if trace is not None:
         progress = trace.progress
-    if progress is not None:
-        progress.model_calls += 1
-        if role != "report":
-            progress.model_rounds += 1
+    if progress is not None and role != "report":
+        progress.model_rounds += 1
 
-    with trace_call(trace, "model", role=role, model_name=MODEL_NAME, **fields) as event:
-        reply = await model.ainvoke(messages)
-        usage = getattr(reply, "usage_metadata", None) or {}
-        event.update(input_tokens=usage.get("input_tokens"), output_tokens=usage.get("output_tokens"))
-        return reply
+    options = reasoning_options(role)
+    size = model_input_bytes(messages)
+
+    async def attempt(timeout, retry):
+        if progress is not None:
+            progress.model_calls += 1
+        with trace_call(trace, "model", role=role, model_name=MODEL_NAME, **options,
+                        input_bytes=size, timeout_seconds=timeout, retry=retry, **fields) as event:
+            async with asyncio.timeout(timeout if retry else None):
+                reply = await model.ainvoke(messages, **options)
+            usage = getattr(reply, "usage_metadata", None) or {}
+            metadata = getattr(reply, "response_metadata", None) or {}
+            event.update(input_tokens=usage.get("input_tokens"), output_tokens=usage.get("output_tokens"),
+                         reasoning_tokens=(usage.get("output_token_details") or {}).get("reasoning"),
+                         finish_reason=metadata.get("finish_reason"))
+            return reply
+
+    try:
+        return await attempt(MODEL_TIMEOUT_SECONDS, False)
+    except (TimeoutError, ConnectionError, APIConnectionError, InternalServerError) as exc:
+        if trace is None or not trace.retry_limit:
+            raise
+        timeout = reserve_retry(trace, role, exc)
+        if not timeout:
+            raise
+    return await attempt(timeout, True)

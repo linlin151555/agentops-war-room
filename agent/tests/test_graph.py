@@ -12,7 +12,7 @@ from mcp import Client
 from agent.investigation import graph, workflow
 from agent.mcp_server import build_server
 from agent.storage import EvidenceStore
-from agent.tests.fixtures import END, START, TRACE_ID, draft, incident, metric_payload, trace_payload
+from agent.tests.fixtures import END, START, TRACE_ID, draft, incident, log_payload, metric_payload, trace_payload
 from agent.investigation.trajectory import InvestigationTrace
 from app.observability.queries import EvidenceClient
 
@@ -29,7 +29,7 @@ class GraphTests(unittest.IsolatedAsyncioTestCase):
         self.report_model = AsyncMock()
         self.report_model.ainvoke.side_effect = self.write_draft
 
-    async def write_draft(self, messages):
+    async def write_draft(self, messages, *, reasoning_effort=None):
         evidence = json.loads(messages[-1].content)["evidence"]
         return AIMessage(content=json.dumps(draft(*(item["evidence_id"] for item in evidence))))
 
@@ -71,7 +71,11 @@ class GraphTests(unittest.IsolatedAsyncioTestCase):
             AIMessage(content="", tool_calls=[
                 tool_call("search_traces", "search", start="ignored", end="ignored"),
             ]),
-            AIMessage(content="", tool_calls=[tool_call("get_trace", "detail", trace_id=TRACE_ID)]),
+            AIMessage(content="", tool_calls=[
+                tool_call("search_traces", "again", service_name="order"),
+                tool_call("get_trace", "detail", trace_id=TRACE_ID),
+                tool_call("get_trace", "same", trace_id=TRACE_ID.upper()),
+            ]),
             AIMessage(content="采证结束"),
         ]
         with patch.object(graph, "open_mcp_client", open_connection), patch(
@@ -85,7 +89,7 @@ class GraphTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state["tool_errors"], [])
         self.assertEqual((state["model_rounds"], state["tool_attempts"]), (3, 2))
         self.assertEqual([msg.tool_call_id for msg in state["messages"] if isinstance(msg, ToolMessage)],
-                         ["search", "detail"])
+                         ["search", "again", "detail", "same"])
         self.assertEqual({record.kind for record in state["evidence"].values()}, {"trace_search", "trace"})
         trace = next(record for record in state["evidence"].values() if record.kind == "trace")
         span = trace.observations["spans"][0]
@@ -98,17 +102,102 @@ class GraphTests(unittest.IsolatedAsyncioTestCase):
                           for event in events if event["event"] == "tool_result"],
                          [("mcp", "search"), ("mcp", "detail")])
 
-    async def test_batch_limit_still_replies_to_every_tool_call(self):
-        calls = [tool_call("query_metrics", f"metric-{index}") for index in range(graph.MAX_TOOLS + 2)]
+    async def test_reuse_default_logs_but_execute_changed_filters(self):
+        def logs(service_name, start, end, **kwargs):
+            return log_payload({"event": "order_created", "request_id": kwargs.get("request_id", "a")})
+
+        with patch.dict(graph.TOOL_REGISTRY, {"query_logs": logs}):
+            state = await self.run_graph([
+                AIMessage(content="", tool_calls=[tool_call("query_logs", "first")]),
+                AIMessage(content="", tool_calls=[
+                    tool_call("query_logs", "repeat", start="ignored", service_name="order",
+                              event=None, limit=50, trace_id=None, request_id=None),
+                    tool_call("query_logs", "larger", limit=100),
+                    tool_call("query_logs", "filtered", event="order_created"),
+                    tool_call("query_logs", "a", request_id="a"),
+                    tool_call("query_logs", "b", request_id="b"),
+                    tool_call("query_logs", "other", service_name="payment"),
+                ]),
+                AIMessage(content="结束"),
+            ])
+        self.assertEqual(state["tool_attempts"], 6)
+        self.assertEqual(state["tool_errors"], [])
+        replies = {m.tool_call_id: json.loads(m.content) for m in state["messages"]
+                   if isinstance(m, ToolMessage)}
+        self.assertEqual(replies["repeat"]["evidence_id"], replies["first"]["evidence_id"])
+        self.assertIn("过滤", replies["repeat"]["hint"])
+        events = [json.loads(line) for line in (self.store.folder / "events.jsonl").read_bytes().splitlines()]
+        self.assertEqual([e["tool_call_id"] for e in events if e["event"] == "tool_reused"], ["repeat"])
+        self.assertEqual(sum(e["event"] == "tool_result" for e in events), 6)
+
+    async def test_retry_error_then_reuse_successful_empty_query(self):
+        results = iter([RuntimeError("unavailable"), metric_payload()])
+
+        def metrics(service_name, start, end, metric="up"):
+            result = next(results, None)
+            if isinstance(result, Exception):
+                raise result
+            return result or metric_payload()
+
+        with patch.dict(graph.TOOL_REGISTRY, {"query_metrics": metrics}):
+            state = await self.run_graph([
+                AIMessage(content="", tool_calls=[
+                    tool_call("query_metrics", "failed"),
+                    tool_call("query_metrics", "retry"),
+                    tool_call("query_metrics", "repeat", metric="up"),
+                ]),
+                AIMessage(content="结束"),
+            ])
+        self.assertEqual(state["tool_attempts"], 2)
+        self.assertEqual(state["tool_errors"], ["query_metrics: RuntimeError"])
+        replies = [json.loads(m.content) for m in state["messages"] if isinstance(m, ToolMessage)]
+        self.assertEqual(replies[-1]["quality"], "empty")
+        self.assertTrue(replies[-1]["reused"])
+
+    async def test_expand_full_order_query_before_report(self):
+        calls = []
+        def logs(service_name, start, end, limit=50, **kwargs):
+            calls.append((service_name, limit))
+            rows = [{"event": "request_completed", "status_code": 200} for _ in range(51)]
+            rows[0] = {"request_id": "r1", "event": "request_completed", "status_code": 201}
+            rows[1] = {"request_id": "r1", "event": "order_completed", "order_status": "PAID"}
+            return log_payload(*rows[:limit])
+
+        with patch.dict(graph.TOOL_REGISTRY, {"query_logs": logs}):
+            state = await self.run_graph([
+                AIMessage(content="", tool_calls=[tool_call("query_logs", "first", limit=50)]),
+                AIMessage(content="结束"),
+            ])
+        self.assertEqual(calls, [("order", 50), ("order", 100)])
+        self.assertEqual((state["tool_attempts"], state["model_rounds"]), (2, 2))
+        self.assertEqual(len(state["evidence"]), 2)
+        shown = json.loads(self.report_model.ainvoke.await_args.args[0][-1].content)["evidence"]
+        self.assertEqual([r["query"]["limit"] for r in shown], [100])
+
+    async def test_no_expansion_after_known_failure(self):
         with patch.dict(graph.TOOL_REGISTRY, {
-            "query_metrics": lambda service_name, start, end: metric_payload("1"),
+            "query_logs": lambda **kw: log_payload({"event": "payment_unavailable", "request_id": "r1"}),
+        }):
+            state = await self.run_graph([
+                AIMessage(content="", tool_calls=[tool_call("query_logs", "first", limit=1)]),
+                AIMessage(content="结束"),
+            ])
+        self.assertEqual(state["tool_attempts"], 1)
+
+    async def test_batch_limit_still_replies_to_every_tool_call(self):
+        calls = [tool_call("query_logs", f"log-{index}", request_id=f"r{index}")
+                 for index in range(graph.MAX_TOOLS + 2)]
+        calls.append(tool_call("query_logs", "repeat", request_id="r0"))
+        with patch.dict(graph.TOOL_REGISTRY, {
+            "query_logs": lambda service_name, start, end, request_id: log_payload(),
         }):
             state = await self.run_graph([AIMessage(content="", tool_calls=calls)])
         replies = [msg for msg in state["messages"] if isinstance(msg, ToolMessage)]
         self.assertEqual([msg.tool_call_id for msg in replies], [call["id"] for call in calls])
         self.assertEqual(state["tool_attempts"], graph.MAX_TOOLS)
-        self.assertEqual(len(state["evidence"]), 1)
-        for msg in replies[-2:]:
+        self.assertEqual(len(state["evidence"]), graph.MAX_TOOLS)
+        self.assertTrue(json.loads(replies[-1].content)["reused"])
+        for msg in replies[-3:-1]:
             self.assertEqual(json.loads(msg.content), {"error": "tool_budget_exhausted"})
 
     async def test_round_limit_stops_model_requesting_more_tools(self):
@@ -121,7 +210,7 @@ class GraphTests(unittest.IsolatedAsyncioTestCase):
         }):
             state = await self.run_graph(replies)
         self.assertEqual(state["model_rounds"], graph.MAX_ROUNDS)
-        self.assertEqual(state["tool_attempts"], graph.MAX_ROUNDS)
+        self.assertEqual(state["tool_attempts"], 1)
 
     async def test_tool_error_and_empty_response_have_distinct_receipts(self):
         calls = [

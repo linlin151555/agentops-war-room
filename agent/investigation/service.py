@@ -12,13 +12,13 @@ from anyio import CancelScope, move_on_after
 
 from agent.schemas import Incident, IncidentCreate, now_utc
 from agent.storage import ROOT, EvidenceStore, json_bytes, write_atomic
+from agent.investigation.budget import DEADLINE_SECONDS
 from agent.investigation.trajectory import InvestigationTrace
 from agent.investigation.workflow import complete_investigation, resolve_workflow, run_investigation
 
 
 logger = logging.getLogger(__name__)
 ACTIVE = {"queued", "running"}
-DEADLINE_SECONDS = 180
 SHUTDOWN_GRACE_SECONDS = 8
 
 
