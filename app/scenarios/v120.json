@@ -1,0 +1,7 @@
+{
+  "c09": "row_lock",
+  "c10": "slow_sql",
+  "c11": "short_timeout",
+  "c12": "mixed",
+  "c13": "normal"
+}

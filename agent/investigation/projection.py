@@ -11,6 +11,8 @@ MAX_TRACE_CANDIDATES = 5
 LOG_FIELDS = (
     "timestamp", "event", "request_id", "trace_id", "status_code", "duration_ms",
     "order_status", "payment_status", "pool_size", "max_overflow", "pool_timeout_seconds",
+    "payment_timeout_ms", "db_operation", "db_duration_ms", "db_wait_event_type",
+    "blocking_sessions", "plan_node", "connection_acquired",
 )
 SPAN_FIELDS = (
     "service_name", "name", "kind", "spanId", "parentSpanId",

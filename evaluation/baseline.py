@@ -39,17 +39,18 @@ def decide(records, errors, *, store=None):
     timeout = ids(records, "http", status_code=504)
     failed = ids(records, "http", status_code=503)
     if timeout and not failed:
-        slow = {
-            r["request_id"] for r in rows(records, "payment")
-            if r.get("request_id") and r.get("event") == "request_completed"
-            and isinstance(r.get("duration_ms"), (int, float))
-            and r["duration_ms"] > WAIT_MS
-        }
-        matched = timeout & ids(records, "order", event="payment_timeout") & slow
-        if matched:
-            return report("likely_cause",
-                          f"{min(matched)} 的 Order 等待超时，关联 Payment 响应超过 3 秒，可能为支付响应延迟。",
-                          "http", "order", "payment")
+        for row in rows(records, "order"):
+            rid = row.get("request_id")
+            limit = row.get("payment_timeout_ms", WAIT_MS)
+            if (rid not in timeout or row.get("event") != "payment_timeout"
+                    or type(limit) not in (int, float) or not 0 < limit < float("inf")):
+                continue
+            if any(r.get("request_id") == rid and r.get("event") == "request_completed"
+                   and type(r.get("duration_ms")) in (int, float) and r["duration_ms"] > limit
+                   for r in rows(records, "payment")):
+                return report("likely_cause",
+                              f"{rid} 的 Order 等待超时，关联 Payment 响应超过 {limit / 1000:g} 秒，可能为支付响应延迟。",
+                              "http", "order", "payment")
     elif failed and not timeout:
         pool = failed & ids(records, "order", event="payment_db_pool_timeout")
         pool &= ids(records, "pool", event="db_pool_wait_timeout")
