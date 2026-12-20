@@ -1,7 +1,8 @@
 """从模型可见的业务日志和 Trace 详情提取同一请求的观测。"""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
+import math
 import re
 
 from agent.investigation.projection import model_evidence
@@ -16,6 +17,10 @@ def _utc(value):
     except (ValueError, TypeError, OverflowError):
         pass
     return None
+
+
+def _duration(value):
+    return type(value) in (int, float) and 0 <= value < math.inf
 
 
 def request_facts(records):
@@ -58,11 +63,16 @@ def request_facts(records):
                         microsecond=ns % 10**9 // 1000).isoformat(timespec="microseconds")
                 except (KeyError, ValueError, TypeError, OverflowError, OSError):
                     at = None
+                status = span.get("http_status_code")
+                # 部分历史服务端 Span 只在标准路由名称末尾带 HTTP 状态。
+                if status is None and (suffix := re.search(r" HTTP ([1-5]\d\d)$", span["name"])):
+                    status = int(suffix[1])
                 event = dict(service=span.get("service_name"), event="server_span", at=at,
-                             duration_ms=span.get("duration_ms"), status_code=span.get("http_status_code"))
+                             duration_ms=span.get("duration_ms"), status_code=status)
                 entries.append((scope, None, tid, event, record.evidence_id))
 
     groups = {}
+    event_source = {}
     for scope, rid, tid, event, eid in entries:
         if not tid and len(traces[scope, rid]) == 1:
             tid = next(iter(traces[scope, rid]))
@@ -76,6 +86,7 @@ def request_facts(records):
             fact["evidence_ids"].append(eid)
         if event not in fact["timeline"]:
             fact["timeline"].append(event)
+            event_source[id(event)] = eid
 
     facts = {}
     ordered = sorted(groups.values(), key=lambda f: (f["request_id"] or "", f["trace_id"] or ""))
@@ -93,17 +104,104 @@ def request_facts(records):
         timeout = [e for e in timeline if e["service"] == "order" and e["event"] == "payment_timeout"]
         responses = [e for e in timeline if e["service"] == "payment"
                      and e["event"] in ("request_completed", "server_span")
-                     and isinstance(e.get("duration_ms"), (int, float))]
+                     and _duration(e.get("duration_ms"))]
         if timeout:
             fact["payment_timing"] = "matched" if responses and not fact["conflict"] else "missing"
             # 日志和服务器 Span 可能相差几微秒，优先比较同类型事件。
-            logged = {e["at"] for e in responses if e["event"] == "request_completed" and e["at"]}
-            ends = logged or {e["at"] for e in responses if e["at"]}
-            if len(timeout) == 1 and timeout[0]["at"] and len(ends) == 1 and not fact["conflict"]:
-                delta = datetime.fromisoformat(ends.pop()) - datetime.fromisoformat(timeout[0]["at"])
+            logged = [e for e in responses if e["event"] == "request_completed" and e["at"]]
+            ends = logged or [e for e in responses if e["at"]]
+            if len(timeout) == 1 and timeout[0]["at"] and len({e["at"] for e in ends}) == 1 and not fact["conflict"]:
+                delta = datetime.fromisoformat(ends[0]["at"]) - datetime.fromisoformat(timeout[0]["at"])
                 fact["payment_end_minus_timeout_ms"] = round(delta.total_seconds() * 1000, 3)
+                fact["timing_evidence_ids"] = [event_source[id(e)] for e in (timeout[0], ends[0])]
         facts[f"R{i}"] = fact
     return facts
+
+
+def _range(values):
+    return {"count": len(values), "min": min(values), "max": max(values)}
+
+
+def _log_summary(item):
+    """分查询统计可见的完成事件，避免叠加重叠查询或把展示样本当成全量。"""
+    obs = item["observations"]
+    rows = obs.get("logs", [])
+    completed = [r for r in rows if r.get("event") == "request_completed"]
+    upstream = (obs.get("upstream_may_be_truncated", False)
+                or obs.get("returned_rows", len(rows)) >= item["query"].get("limit", 50))
+    summary = {
+        "service": item["service_names"][0],
+        "upstream_may_be_truncated": upstream,
+        "display_truncated": bool(obs.get("display_truncated") or obs.get("matched_rows", 0) > len(rows)),
+        "visible_completed": len(completed),
+    }
+    if item["truncated"] and not upstream and not summary["display_truncated"]:
+        summary["truncation_unknown"] = True
+    codes = Counter()
+    durations = defaultdict(list)
+    for row in completed:
+        code = str(row.get("status_code"))
+        if not re.fullmatch(r"[1-5][0-9]{2}", code):
+            continue
+        codes[code] += 1
+        if _duration(row.get("duration_ms")):
+            durations[code].append(row["duration_ms"])
+    if codes:
+        summary["visible_http_counts"] = dict(codes)
+    if durations:
+        summary["visible_duration_ms_by_http"] = {code: _range(v) for code, v in durations.items()}
+
+    total = obs.get("event_counts", {}).get("request_completed")
+    counts = obs.get("status_code_counts", {})
+    if total is None and not (upstream or item["truncated"] or summary["display_truncated"]):
+        total, counts = len(completed), codes
+    if total is not None:
+        summary["query_completed"] = total
+    # 查询统计必须覆盖展示样本，且状态码和完成事件的口径一致。
+    if (total and all(re.fullmatch(r"[1-5][0-9]{2}", k) and type(n) is int and n >= 0
+                      for k, n in counts.items()) and sum(counts.values()) == total
+            and sum(codes.values()) == len(completed) and codes <= Counter(counts)
+            and not any(r.get("status_code") is not None and r.get("event") != "request_completed"
+                        for r in rows)):
+        summary["query_http_counts"] = dict(counts)
+        summary["query_5xx_ratio"] = round(sum(n for k, n in counts.items() if k.startswith("5")) / total, 6)
+
+    configs = []
+    for row in rows:
+        if row.get("event") != "db_pool_wait_timeout":
+            continue
+        config = {k: row[k] for k in ("pool_size", "max_overflow", "pool_timeout_seconds")
+                  if type(row.get(k)) in (int, float) and math.isfinite(row[k])}
+        if config and config not in configs:
+            configs.append(config)
+    if configs:
+        summary["observed_pool_configs"] = configs
+    return summary
+
+
+def computed_facts(evidence, facts):
+    """使用已编号的模型输入，保留计算所需的请求及证据范围。"""
+    result = {"log_queries": {
+        item["evidence_id"]: _log_summary(item) for item in evidence
+        if item["kind"] == "logs" and item["quality"] == "observed"
+    }}
+    matched = {}
+    deltas = {}
+    for key, fact in facts.items():
+        if fact["conflict"]:
+            continue
+        services = {e["service"] for e in fact["timeline"]}
+        if {"order", "payment"} <= services:
+            matched[key] = fact
+            if "payment_end_minus_timeout_ms" in fact:
+                deltas[key] = fact["payment_end_minus_timeout_ms"]
+    result["linked_requests"] = list(matched)
+    if deltas:
+        result["payment_end_minus_timeout_ms"] = {
+            **_range(deltas.values()), "requests": list(deltas),
+            "evidence_ids": list(dict.fromkeys(eid for key in deltas for eid in matched[key]["timing_evidence_ids"])),
+        }
+    return result
 
 
 REF = re.compile(r"\[(R[0-9]+)\]")

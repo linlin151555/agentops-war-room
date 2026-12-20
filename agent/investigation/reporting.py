@@ -11,9 +11,10 @@ from typing import Literal, NotRequired, TypedDict
 from pydantic import Field, ValidationError
 
 from agent.schemas import BUSINESS_EVENTS, Evidence, IncidentCreate, StrictModel, now_utc
+from agent.investigation.claim_support import check_claim
 from agent.investigation.selection import ERROR_EVENTS
 from agent.investigation.request_facts import (
-    check_ids, order_timeout_only, request_facts, resolve_text, unlinked_timeout,
+    check_ids, computed_facts, order_timeout_only, request_facts, resolve_text, unlinked_timeout,
 )
 from app.observability.queries import log_rows
 from agent.investigation.state import InvestigationState
@@ -58,16 +59,22 @@ def tools_unavailable_draft() -> str:
     ).model_dump_json()
 
 
-def number_report_evidence(context: dict) -> dict[str, str]:
-    """只改写本次报告输入中的引用字段，返回供校验使用的反向映射。"""
+def number_report_evidence(context: dict, *, expand_facts=True) -> dict[str, str]:
+    """给报告输入编号，再用短编号生成可引用的统计。"""
     aliases = {item["evidence_id"]: f"E{i}" for i, item in enumerate(context["evidence"], 1)}
     for item in context["evidence"]:
         item["evidence_id"] = aliases[item["evidence_id"]]
     for group in (*context["request_facts"].values(), *context.get("associations", [])):
         group["evidence_ids"] = [aliases[key] for key in group["evidence_ids"]]
+    for fact in context["request_facts"].values():
+        timing = fact.pop("timing_evidence_ids", None)
+        if expand_facts and timing:
+            fact["timing_evidence_ids"] = [aliases[key] for key in timing]
     plan = context.get("followup_plan")
     if plan:
         context["followup_plan"] = {**plan, "evidence_id": aliases[plan["evidence_id"]]}
+    if expand_facts:
+        context["computed_facts"] = computed_facts(context["evidence"], context["request_facts"])
     return {alias: key for key, alias in aliases.items()}
 
 
@@ -473,6 +480,17 @@ def validate_draft(store: EvidenceStore, state: ReportInput):
         draft = timeout_gap(facts, upstream_only=True)
         links = validate_references(draft, store, state["evidence"], state["tool_errors"])
         correction = "模型仅凭上游超时信号判断主因，程序复核后改为证据不足。"
+    # 先保留已有的受控降级，再检查实际会归档的陈述。
+    def check(text, path, ids):
+        with at_field("unsupported_claim", path, ids):
+            check_claim(text, [state["evidence"][key] for key in ids], requests=facts,
+                        normal_check=lambda: normal_order_count(records, store, ids))
+
+    for index, finding in enumerate(draft.findings):
+        check(finding.statement, f"findings[{index}].statement", finding.evidence_ids)
+    for index, hypothesis in enumerate(draft.hypotheses):
+        check(hypothesis.explanation, f"hypotheses[{index}].explanation", hypothesis.evidence_ids)
+    check(draft.summary, "summary", links)
     return draft, links, correction
 
 

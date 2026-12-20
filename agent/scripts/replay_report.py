@@ -14,7 +14,9 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from agent.config import MODEL_MAX_RETRIES, MODEL_NAME, MODEL_TIMEOUT_SECONDS
 from agent.investigation.model import build_model, report_options
 from agent.investigation.projection import model_evidence, model_json
-from agent.investigation.prompts import REPORT_SYSTEM_PROMPT, REPORT_TEXT_PROMPT
+from agent.investigation.prompts import (
+    REPORT_CONCISE_PROMPT, REPORT_SIZE_TARGETS, REPORT_STANDARD_PROMPT, REPORT_SYSTEM_PROMPT, REPORT_TEXT_PROMPT,
+)
 from agent.investigation.reporting import (
     effective_records, number_report_evidence, save_report, verified_raw_ref,
     tools_unavailable, tools_unavailable_draft,
@@ -25,7 +27,7 @@ from agent.schemas import Evidence, IncidentCreate
 from agent.storage import ROOT, EvidenceStore, json_bytes
 
 
-def prepare_replay(source: EvidenceStore, output: Path):
+def prepare_replay(source: EvidenceStore, output: Path, *, expand_facts=True):
     original = json.loads((source.folder / "report.json").read_bytes())
     incident = IncidentCreate.model_validate(original["incident"])
     evidence = {k: Evidence.model_validate(v)
@@ -45,17 +47,22 @@ def prepare_replay(source: EvidenceStore, output: Path):
         "request_facts": request_facts(records),
         "tool_errors": original["tool_errors"],
     }
-    evidence_map = number_report_evidence(context)
+    evidence_map = number_report_evidence(context, expand_facts=expand_facts)
     (folder / "evidence_map.json").write_bytes(json_bytes(evidence_map))
     (folder / "context.json").write_bytes(json_bytes(context))
     return original, store, incident, evidence, context, evidence_map
 
 
 def replay(source: EvidenceStore, output: Path, model=None, *, timeout_seconds=MODEL_TIMEOUT_SECONDS,
-           reasoning_effort=None, structured=True):
-    original, store, incident, evidence, context, evidence_map = prepare_replay(source, output)
+           reasoning_effort=None, structured=True, concise=True, expand_facts=True):
+    original, store, incident, evidence, context, evidence_map = prepare_replay(
+        source, output, expand_facts=expand_facts)
     folder = store.folder
-    prompt = REPORT_SYSTEM_PROMPT if structured else REPORT_TEXT_PROMPT
+    prompt = REPORT_SYSTEM_PROMPT if expand_facts else REPORT_CONCISE_PROMPT
+    if not concise:
+        prompt = REPORT_STANDARD_PROMPT
+    if not structured:
+        prompt = REPORT_TEXT_PROMPT
     (folder / "prompt.txt").write_text(prompt, encoding="utf8")
     print("固定证据", len(context["evidence"]), folder)
     payload = model_json(context)
@@ -68,7 +75,7 @@ def replay(source: EvidenceStore, output: Path, model=None, *, timeout_seconds=M
     }
     print("原报告", baseline)
     settings = {
-        **options, "structured": structured,
+        **options, "structured": structured, "concise": structured and concise, "expand_facts": expand_facts,
         "role": "report", "model_name": MODEL_NAME,
         "timeout_seconds": timeout_seconds,
         "max_retries": MODEL_MAX_RETRIES,
@@ -117,6 +124,9 @@ def replay(source: EvidenceStore, output: Path, model=None, *, timeout_seconds=M
               "complete": report["report_status"] == "validated" and finish not in ("length", "max_tokens"),
               "status": report["report_status"], "conclusion": report["conclusion"]}
     if report["report_status"] == "validated":
+        counts = {field: len(report[field]) for field in REPORT_SIZE_TARGETS}
+        result.update(counts=counts, claims=counts["findings"] + counts["hypotheses"],
+                      over_target=[key for key, n in counts.items() if n > REPORT_SIZE_TARGETS[key]])
         result.update(model_conclusion=report.get("original_conclusion", report["conclusion"]),
                       request_correction=report.get("request_correction"))
     if report.get("validation_issue"):
@@ -135,31 +145,44 @@ def main():
                         help="仅本次报告回放的请求超时秒数，默认沿用模型配置（60 秒）")
     parser.add_argument("--reasoning-effort", choices=("low", "high", "max"),
                         help="GLM-5.4 报告思考档位，优先于环境变量，默认 low")
-    parser.add_argument("--compare-formats", action="store_true",
+    comparison_modes = parser.add_mutually_exclusive_group()
+    comparison_modes.add_argument("--compare-facts", action="store_true",
+                                  help="固定精简版报告，对照扩展请求事实前后，每例最多两次请求")
+    comparison_modes.add_argument("--compare-length", action="store_true",
+                                  help="固定证据和 JSON 模式，对照原版与精简版报告，每例最多两次请求")
+    comparison_modes.add_argument("--compare-formats", action="store_true",
                         help="按相同证据分别运行原提示词和结构化报告，每份调查最多两次报告请求")
     args = parser.parse_args()
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("--timeout 必须为有限正数")
-    output = ROOT.parent / "repair" / "10" / uuid4().hex
+    if args.compare_facts:
+        group, title, modes = "report-facts", "请求事实对照", ("concise", "expanded")
+    elif args.compare_length:
+        group, title, modes = "report-length", "报告篇幅对照", ("standard", "concise")
+    elif args.compare_formats:
+        group, title, modes = "10", "报告格式对照", ("text", "structured")
+    else:
+        group, title, modes = "10", "", ("expanded",)
+    output = ROOT.parent / "repair" / group / uuid4().hex
     sources = [EvidenceStore(ROOT, investigation_id=i) for i in dict.fromkeys(args.investigations)]
     model = build_model(timeout_seconds=args.timeout) if args.execute else None
     results = []
     comparison = {}
-    modes = ("text", "structured") if args.compare_formats else ("structured",)
     for source in sources:
         pair = {}
         for mode in modes:
-            target = output / mode if args.compare_formats else output
+            target = output / mode if len(modes) > 1 else output
             print("报告模式", mode)
             results.append(replay(source, target, model, timeout_seconds=args.timeout,
-                                  reasoning_effort=args.reasoning_effort, structured=mode == "structured"))
-            if args.compare_formats and args.execute:
+                                  reasoning_effort=args.reasoning_effort, structured=mode != "text",
+                                  concise=mode in ("concise", "expanded"), expand_facts=mode == "expanded"))
+            if len(modes) > 1 and args.execute:
                 pair[mode] = json.loads((target / source.investigation_id / "result.json").read_bytes())
         if pair:
             comparison[source.investigation_id] = pair
             (output / "comparison.json").write_bytes(json_bytes(comparison))
     if comparison:
-        print("报告格式对照", output / "comparison.json")
+        print(title, output / "comparison.json")
     if False in results:
         raise SystemExit(1)
 

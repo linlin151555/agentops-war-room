@@ -3,7 +3,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from agent.investigation.reporting import resolve_requests, save_report, ReportDraft
+from agent.investigation.projection import model_evidence
+from agent.investigation.reporting import number_report_evidence, resolve_requests, save_report, ReportDraft
 from agent.investigation.request_facts import check_ids, request_facts, unlinked_timeout
 from agent.storage import EvidenceStore
 from agent.tests.fixtures import draft, log_payload
@@ -29,6 +30,57 @@ class RequestFactTests(unittest.TestCase):
         return save_report(self.store, dict(
             incident=self.incident, evidence={r.evidence_id: r for r in records},
             tool_errors=[], report_draft=json.dumps(proposal), model_rounds=1, tool_attempts=2))
+
+    def context(self, records, expand=True):
+        context = dict(evidence=[model_evidence(r) for r in records], request_facts=request_facts(records))
+        number_report_evidence(context, expand_facts=expand)
+        return context
+
+    def test_delta_uses_only_endpoint_sources_and_keeps_baseline(self):
+        order, payment = self.load("cf00")
+        records = [order, payment, payment.model_copy(update={"evidence_id": "duplicate"})]
+        context = self.context(records)
+        stats = context["computed_facts"]
+        self.assertEqual(stats["linked_requests"], ["R1"])
+        self.assertEqual(stats["payment_end_minus_timeout_ms"], {
+            "count": 1, "min": 1020, "max": 1020, "requests": ["R1"], "evidence_ids": ["E1", "E2"]})
+        self.assertNotIn("duplicate", json.dumps(context))
+        baseline = self.context(records, False)
+        self.assertNotIn("computed_facts", baseline)
+        self.assertNotIn("timing_evidence_ids", baseline["request_facts"]["R1"])
+
+    def test_missing_conflicting_and_ambiguous_endpoints(self):
+        for case in ("cf02", "cf03"):
+            stats = self.context(self.load(case))["computed_facts"]
+            self.assertEqual(stats["linked_requests"], [])
+            self.assertNotIn("payment_end_minus_timeout_ms", stats)
+        records = self.load("cf01")
+        rows = records[1].observations["logs"]
+        rows.append(dict(rows[0], timestamp="2026-01-01T00:00:00Z"))
+        self.assertNotIn("payment_end_minus_timeout_ms", self.context(records)["computed_facts"])
+        rows[0]["request_id"] = "r2"
+        self.assertEqual(self.context(records)["computed_facts"]["linked_requests"], [])
+
+    def test_query_counts_do_not_expand_visible_duration_coverage(self):
+        order, payment = self.load("cf00")
+        order.observations.update(
+            logs=[dict(event="request_completed", status_code=503, duration_ms=295),
+                  dict(event="request_completed", status_code=503, duration_ms=-1)],
+            event_counts={"request_completed": 8}, status_code_counts={"503": 7, "201": 1},
+            display_truncated=True, returned_rows=50)
+        pool = dict(event="db_pool_wait_timeout", pool_size=1, max_overflow=0, pool_timeout_seconds=0.25)
+        payment.observations["logs"] = [pool, pool]
+        stats = self.context([order, payment])["computed_facts"]["log_queries"]
+        self.assertEqual(stats["E1"]["query_5xx_ratio"], 0.875)
+        self.assertEqual(stats["E1"]["visible_http_counts"], {"503": 2})
+        self.assertTrue(stats["E1"]["display_truncated"])
+        self.assertTrue(stats["E1"]["upstream_may_be_truncated"])
+        self.assertEqual(stats["E1"]["visible_duration_ms_by_http"]["503"], {"count": 1, "min": 295, "max": 295})
+        self.assertEqual(stats["E2"]["observed_pool_configs"], [
+            {"pool_size": 1, "max_overflow": 0, "pool_timeout_seconds": 0.25}])
+        self.assertNotIn("query_5xx_ratio", stats["E2"])
+        order.observations["status_code_counts"].pop("201")
+        self.assertNotIn("query_5xx_ratio", self.context([order])["computed_facts"]["log_queries"]["E1"])
 
     def test_timeout_signal_alone_cannot_explain_cause(self):
         for case in ("cf02", "c08"):

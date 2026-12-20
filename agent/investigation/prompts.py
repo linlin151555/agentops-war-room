@@ -80,12 +80,54 @@ likely_cause 至少给出一条有观测支持的假设。已见异常但不能�
 """
 
 
-REPORT_SYSTEM_PROMPT = REPORT_TEXT_PROMPT + (
-    "\n输出必须符合下列 JSON Schema，只返回报告对象，不要返回 Schema 或 Markdown。"
-    "所有层级都禁止添加额外字段。每条事实和假设至少引用一个有效证据编号。"
-    "没有证据支持的内容写入 missing_evidence，不要构造空引用的事实。\n"
-    + json.dumps(ReportDraft.model_json_schema(), ensure_ascii=False, separators=(",", ":"))
-)
+REPORT_SIZE_TARGETS = {"findings": 4, "hypotheses": 2, "missing_evidence": 3, "recommendations": 3}
+
+CONCISE_REPORT_GUIDANCE = """
+报告篇幅与取舍：
+- 摘要只写一段，点明结论和适用范围。把批量症状与已核实的单笔原因分开。
+- 优先选 2～4 条关键事实，覆盖异常表现、同请求的上下游证据、关键反证或正常判断的必要依据。
+  每条只写一个能独立核对的判断，附上支持整条判断的引用。合并重复观测，不把无关陈述挤进一条。
+  证据少时可少于两条，不凑数。不逐笔罗列相似请求，不为展示查过的工具而逐项复述指标。
+- likely_cause 的第一条假设只解释直接原因。仅当另一项独立观测能区分不同机制时才加一条次要假设。
+  不重复描述同一原因，不凭症状相似推断其他请求同因。正常或证据不足时 hypotheses 必须为空数组。
+- 缺失证据和检查建议各选最重要的 1～3 条，无内容时用空数组。保留影响结论的采证失败和范围限制。
+  没有独立证据的深层原因只写为待核查事项，不写成事实或候选原因。
+"""
+
+
+FACT_GUIDANCE = """
+优先按 computed_facts 核对数字，归因仍须结合原始观测。
+- log_queries 按证据编号分列，引用对应编号。query_completed 统计查询匹配的完成事件，可能含非交易请求。
+  query_5xx_ratio 分母是 query_completed，不能当作交易失败率。visible_* 仅统计展示的 request_completed，耗时范围须写对应状态码的样本数。
+  展示截断时不得把样本分布推广到未展示请求，上游截断时不得推断全窗总数。不同查询不可相加。
+- linked_requests 只说明可关联两侧观测。引用超时后结束的时差时带齐该统计的 evidence_ids，限定在其 requests 内。
+  HTTP 状态归属记录它的服务端，不能把上游响应码写成客户端 Span 的响应码。
+- observed_pool_configs 仅为等待超时事件记录的配置。请求耗时和池大小不能证明连接持有者或持有时长。
+  缺少借出归还记录时，不推测某笔请求独占连接。
+"""
+
+
+def structured_report_prompt(*, concise: bool, expand_facts=False) -> str:
+    schema = ReportDraft.model_json_schema()
+    guidance = ""
+    if concise:
+        guidance = CONCISE_REPORT_GUIDANCE
+        # 限定模型的生成目标，归档校验仍保留完整的合法观测及程序补充的缺口。
+        for field, maximum in REPORT_SIZE_TARGETS.items():
+            schema["properties"][field]["maxItems"] = maximum
+    if expand_facts:
+        guidance += FACT_GUIDANCE
+    return REPORT_TEXT_PROMPT + guidance + (
+        "\n输出必须符合下列 JSON Schema，只返回报告对象，不要返回 Schema 或 Markdown。"
+        "所有层级都禁止添加额外字段。每条事实和假设至少引用一个有效证据编号。"
+        "没有证据支持的内容写入 missing_evidence，不要构造空引用的事实。\n"
+        + json.dumps(schema, ensure_ascii=False, separators=(",", ":"))
+    )
+
+
+REPORT_STANDARD_PROMPT = structured_report_prompt(concise=False)
+REPORT_CONCISE_PROMPT = structured_report_prompt(concise=True)
+REPORT_SYSTEM_PROMPT = structured_report_prompt(concise=True, expand_facts=True)
 
 
 def build_investigation_messages(incident: IncidentCreate) -> list[BaseMessage]:

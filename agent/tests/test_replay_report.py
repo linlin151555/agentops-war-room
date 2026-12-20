@@ -6,7 +6,9 @@ from unittest.mock import Mock, patch
 
 from langchain_core.messages import AIMessage
 
-from agent.investigation.prompts import REPORT_SYSTEM_PROMPT, REPORT_TEXT_PROMPT
+from agent.investigation.prompts import (
+    REPORT_CONCISE_PROMPT, REPORT_STANDARD_PROMPT, REPORT_SYSTEM_PROMPT, REPORT_TEXT_PROMPT,
+)
 from agent.investigation.reporting import ReportDraft
 from agent.scripts import replay_report
 from agent.scripts.replay_report import replay
@@ -75,6 +77,77 @@ class ReplayReportTests(unittest.TestCase):
         pair = json.loads(next(root.rglob("comparison.json")).read_bytes())[key]
         self.assertEqual(pair["text"]["validation_issue"]["code"], "extra_forbidden")
         self.assertTrue(pair["structured"]["complete"])
+
+    def test_concise_prompt_reduces_generation_targets_without_changing_archive_schema(self):
+        schema = json.loads(REPORT_SYSTEM_PROMPT.splitlines()[-1])
+        standard = json.loads(REPORT_STANDARD_PROMPT.splitlines()[-1])
+        self.assertEqual(standard, ReportDraft.model_json_schema())
+        for field, maximum in (("findings", 4), ("hypotheses", 2),
+                               ("missing_evidence", 3), ("recommendations", 3)):
+            self.assertEqual(schema["properties"][field]["maxItems"], maximum)
+            self.assertNotIn("minItems", schema["properties"][field])
+        self.assertEqual(schema["$defs"], standard["$defs"])
+        self.assertEqual(schema["required"], standard["required"])
+        self.assertTrue(ReportDraft.model_validate(draft(*["E1"] * 5)))
+
+    @patch("agent.investigation.model.MODEL_NAME", "glm-5.4")
+    @patch("agent.investigation.model.MODEL_PROVIDER", "openai")
+    def test_length_comparison_keeps_evidence_and_counts_only_validated_claims(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        store = EvidenceStore(root / "investigations")
+        row = {"event": "request_completed", "status_code": 504}
+        store.save(source="loki", kind="logs", service="order", start=START, end=END,
+                   query={"service_name": "order"}, payload=log_payload(row),
+                   summary="超时", quality="observed", observations={"logs": [row]})
+        (store.folder / "report.json").write_bytes(json_bytes({
+            "incident": incident().model_dump(mode="json"), "tool_errors": [],
+        }))
+        model = Mock()
+        model.invoke.side_effect = [AIMessage(content=json.dumps(draft(*["E1"] * n))) for n in (5, 1)]
+        with (patch("sys.argv", ["replay_report", store.investigation_id, "--compare-length", "--execute"]),
+              patch.object(replay_report, "ROOT", root / "investigations"),
+              patch.object(replay_report, "build_model", return_value=model)):
+            replay_report.main()
+        standard, concise = model.invoke.call_args_list
+        self.assertEqual(standard.kwargs, concise.kwargs)
+        self.assertEqual(standard.kwargs["response_format"], {"type": "json_object"})
+        self.assertEqual(standard.args[0][1].content, concise.args[0][1].content)
+        self.assertEqual(standard.args[0][0].content, REPORT_STANDARD_PROMPT)
+        self.assertEqual(concise.args[0][0].content, REPORT_CONCISE_PROMPT)
+        pair = json.loads(next(root.rglob("comparison.json")).read_bytes())[store.investigation_id]
+        self.assertEqual(pair["standard"]["claims"], 5)
+        self.assertEqual(pair["standard"]["over_target"], ["findings"])
+        self.assertEqual(pair["concise"]["counts"]["hypotheses"], 0)
+        self.assertEqual(pair["concise"]["claims"], 1)
+        self.assertFalse(pair["concise"]["over_target"])
+
+    def test_compare_facts_uses_same_evidence_and_concise_schema(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        store = EvidenceStore(root / "investigations")
+        row = dict(event="request_completed", request_id="r1", status_code=504)
+        store.save(source="loki", kind="logs", service="order", start=START, end=END,
+                   query={"service_name": "order"}, payload=log_payload(row),
+                   summary="超时", quality="observed", observations={"logs": [row]})
+        (store.folder / "report.json").write_bytes(json_bytes({
+            "incident": incident().model_dump(mode="json"), "tool_errors": [],
+        }))
+        model = Mock()
+        model.invoke.return_value = AIMessage(content=json.dumps(draft("E1")))
+        with (patch("sys.argv", ["replay_report", store.investigation_id, "--compare-facts", "--execute"]),
+              patch.object(replay_report, "ROOT", root / "investigations"),
+              patch.object(replay_report, "build_model", return_value=model)):
+            replay_report.main()
+        before, after = model.invoke.call_args_list
+        self.assertEqual(before.kwargs, after.kwargs)
+        self.assertEqual(before.args[0][0].content, REPORT_CONCISE_PROMPT)
+        self.assertEqual(after.args[0][0].content, REPORT_SYSTEM_PROMPT)
+        self.assertEqual(REPORT_SYSTEM_PROMPT.splitlines()[-1], REPORT_CONCISE_PROMPT.splitlines()[-1])
+        context = json.loads(after.args[0][1].content)
+        self.assertEqual(context.pop("computed_facts")["log_queries"]["E1"]["query_5xx_ratio"], 1)
+        self.assertEqual(json.loads(before.args[0][1].content), context)
+        pair = json.loads(next(root.rglob("comparison.json")).read_bytes())[store.investigation_id]
+        self.assertFalse(pair["concise"]["expand_facts"])
+        self.assertTrue(pair["expanded"]["expand_facts"])
 
     def test_structured_output_still_rejects_empty_citations(self):
         root = Path(self.enterContext(TemporaryDirectory()))
