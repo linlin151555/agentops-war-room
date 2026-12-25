@@ -16,9 +16,11 @@ __pycache__/
 # Generated run results, evidence, reports and logs (retained locally).
 /artifacts/
 /docs/weekly_result/
+/docs/阶段学习/
 /logs/
 *.log
 *.log.*
+/localtest/
 
 # Test, coverage, type-checking and lint caches.
 .pytest_cache/
